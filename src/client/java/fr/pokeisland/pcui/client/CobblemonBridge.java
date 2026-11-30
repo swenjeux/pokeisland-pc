@@ -1,6 +1,7 @@
 package fr.pokeisland.pcui.client;
 
 import fr.pokeisland.pcui.PokeIslandPcUi;
+import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
 
 import java.lang.reflect.Method;
@@ -84,9 +85,31 @@ final class CobblemonBridge {
 		Object caughtBall = callOrNull(pokemon, "getCaughtBall");
 		if (caughtBall != null) {
 			Object ballName = callOrNull(caughtBall, "getName");
-			ball = ballName == null ? null : String.valueOf(ballName);
+			ball = ballName == null ? null : prettyBallName(String.valueOf(ballName));
 		}
 		return new PokemonInfo(name, dex, shiny, level, nickname, ball);
+	}
+
+	/** « cobblemon:poke_ball » -> « Poké Ball » (nom traduit du jeu si disponible, sinon mise en forme). */
+	private static String prettyBallName(String id) {
+		String namespace = "cobblemon";
+		String path = id;
+		int colon = id.indexOf(':');
+		if (colon >= 0) {
+			namespace = id.substring(0, colon);
+			path = id.substring(colon + 1);
+		}
+		String key = "item." + namespace + "." + path;
+		if (I18n.exists(key)) {
+			return I18n.get(key);
+		}
+		StringBuilder sb = new StringBuilder();
+		for (String word : path.replace('_', ' ').split(" ")) {
+			if (!word.isEmpty()) {
+				sb.append(Character.toUpperCase(word.charAt(0))).append(word.substring(1)).append(' ');
+			}
+		}
+		return sb.toString().trim();
 	}
 
 	private static String capitalize(String s) {

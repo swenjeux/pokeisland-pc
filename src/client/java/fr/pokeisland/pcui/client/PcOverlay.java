@@ -50,8 +50,8 @@ public class PcOverlay {
 		Font font = Minecraft.getInstance().font;
 		g.pose().pushPose();
 		try {
-			// On dessine au-dessus de tout (les modèles 3D des Pokémon du PC d'origine inclus).
-			g.pose().translate(0.0F, 0.0F, 600.0F);
+			// On dessine au-dessus de tout (icônes et modèles 3D du PC d'origine inclus).
+			g.pose().translate(0.0F, 0.0F, 5000.0F);
 			if (customUiEnabled) {
 				renderCustom(g, font, mouseX, mouseY);
 			} else {
@@ -138,12 +138,21 @@ public class PcOverlay {
 				if (info == null) {
 					continue;
 				}
-				String name = font.plainSubstrByWidth(info.displayName(), slotW - 8);
-				g.drawString(font, name, sx + 4, sy + 4, Theme.TEXT, false);
-				g.drawString(font, info.dexLabel() + " Nv." + info.level(), sx + 4, sy + 15, Theme.MUTED, false);
+				// Nom en haut à gauche (réduit si trop long), étincelle shiny en haut à droite.
+				float nameScale = 0.85F;
+				int nameRoom = slotW - 8 - (info.shiny() ? 13 : 0);
+				String name = font.plainSubstrByWidth(info.displayName(), (int) (nameRoom / nameScale));
+				drawScaled(g, font, name, sx + 4, sy + 4, nameScale, Theme.TEXT);
 				if (info.shiny()) {
-					g.drawString(font, "★", sx + slotW - 10, sy + slotH - 12, GOLD, false);
+					drawSparkle(g, sx + slotW - 10, sy + 4);
 				}
+				// Bas de la case : numéro de Pokédex à gauche, niveau à droite.
+				float smallScale = 0.7F;
+				int bottomY = sy + slotH - 4 - (int) Math.ceil(font.lineHeight * smallScale);
+				drawScaled(g, font, info.dexLabel(), sx + 4, bottomY, smallScale, Theme.MUTED);
+				String level = "Nv." + info.level();
+				int levelX = sx + slotW - 4 - (int) Math.ceil(font.width(level) * smallScale);
+				drawScaled(g, font, level, levelX, bottomY, smallScale, Theme.MUTED);
 				if (mouseX >= sx && mouseX < sx + slotW && mouseY >= sy && mouseY < sy + slotH) {
 					hovered = info;
 				}
@@ -161,6 +170,28 @@ public class PcOverlay {
 		if (hovered != null) {
 			renderTooltip(g, font, hovered, mouseX, mouseY);
 		}
+	}
+
+	/** Texte réduit (échelle < 1), dessiné à la position (x, y) en pixels de l'écran. */
+	private static void drawScaled(GuiGraphics g, Font font, String text, int x, int y, float scale, int color) {
+		g.pose().pushPose();
+		g.pose().translate((float) x, (float) y, 0.0F);
+		g.pose().scale(scale, scale, 1.0F);
+		g.drawString(font, text, 0, 0, color, false);
+		g.pose().popPose();
+	}
+
+	/** Petite étincelle dorée (comme sur les shiny) : une grande de 7x7 et une petite de 3x3. */
+	private static void drawSparkle(GuiGraphics g, int x, int y) {
+		int light = 0xFFFFF3B0;
+		// grande étincelle : branches verticale et horizontale + centre
+		g.fill(x + 3, y, x + 4, y + 7, GOLD);
+		g.fill(x, y + 3, x + 7, y + 4, GOLD);
+		g.fill(x + 2, y + 2, x + 5, y + 5, GOLD);
+		g.fill(x + 3, y + 3, x + 4, y + 4, light);
+		// petite étincelle en bas à gauche
+		g.fill(x - 3, y + 7, x - 2, y + 10, GOLD);
+		g.fill(x - 4, y + 8, x - 1, y + 9, GOLD);
 	}
 
 	private void renderTooltip(GuiGraphics g, Font font, PokemonInfo info, int mouseX, int mouseY) {
