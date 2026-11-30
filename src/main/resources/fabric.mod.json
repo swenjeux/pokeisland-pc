@@ -1,0 +1,29 @@
+{
+	"schemaVersion": 1,
+	"id": "pokeisland_pcui",
+	"version": "${version}",
+	"name": "PokéIsland PC UI",
+	"description": "Nouvelle interface du PC Cobblemon pour PokéIsland (design, tri, filtres).",
+	"authors": [
+		"PokéIsland"
+	],
+	"license": "All-Rights-Reserved",
+	"environment": "client",
+	"entrypoints": {
+		"main": [
+			"fr.pokeisland.pcui.PokeIslandPcUi"
+		],
+		"client": [
+			"fr.pokeisland.pcui.client.PokeIslandPcUiClient"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.16.0",
+		"minecraft": "~1.21.1",
+		"java": ">=21",
+		"fabric-api": "*"
+	},
+	"recommends": {
+		"cobblemon": "*"
+	}
+}
