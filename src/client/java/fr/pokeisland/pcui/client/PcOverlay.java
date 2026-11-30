@@ -12,6 +12,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -161,6 +162,10 @@ public class PcOverlay {
 				if (info.shiny()) {
 					drawSparkle(g, sx + slotW - 10, sy + 4);
 				}
+				// Milieu : nom de la catégorie (si la case est assez haute), dans la couleur du cadre.
+				if (info.category() != Category.NONE && slotH >= 34) {
+					drawScaled(g, font, info.category().label, sx + 4, sy + 14, 0.6F, info.category().color);
+				}
 				// Bas : icône de Pokéball, badge du numéro de Pokédex, niveau à droite.
 				float small = 0.65F;
 				int rowTop = sy + slotH - 3 - 9;
@@ -250,22 +255,40 @@ public class PcOverlay {
 		String title = info.nickname() != null && !info.nickname().isBlank()
 				? info.nickname() + " (" + info.species() + ")"
 				: info.species();
-		String[] lines = {
-				title,
-				"Niveau " + info.level() + "   " + info.dexLabel(),
-				info.shiny() ? "Shiny" : null,
-				info.category() != Category.NONE ? "Catégorie : " + info.category().label : null,
-				info.ball() != null ? "Pokéball : " + info.ball() : null
-		};
-		int width = 0;
-		int count = 0;
-		for (String line : lines) {
-			if (line != null) {
-				width = Math.max(width, font.width(line));
-				count++;
-			}
+		List<String> lines = new ArrayList<>();
+		List<Integer> colors = new ArrayList<>();
+		lines.add(title);
+		colors.add(Theme.TEXT);
+		lines.add("Niveau " + info.level() + "   " + info.dexLabel());
+		colors.add(Theme.TEXT);
+		if (info.shiny()) {
+			lines.add("Shiny");
+			colors.add(GOLD);
 		}
-		int h = count * 11 + 6;
+		if (info.category() != Category.NONE) {
+			lines.add("Catégorie : " + info.category().label);
+			colors.add(info.category().color);
+		}
+		if (info.ball() != null) {
+			lines.add("Pokéball : " + info.ball());
+			colors.add(Theme.TEXT);
+		}
+		if (Screen.hasShiftDown()) {
+			// Détails techniques (utiles pour repérer comment le serveur identifie fusions et événements).
+			for (String part : info.debug().split(" \\| ")) {
+				lines.add(font.plainSubstrByWidth(part, 300));
+				colors.add(Theme.MUTED);
+			}
+		} else {
+			lines.add("Maj : détails techniques");
+			colors.add(Theme.MUTED);
+		}
+
+		int width = 0;
+		for (String line : lines) {
+			width = Math.max(width, font.width(line));
+		}
+		int h = lines.size() * 11 + 6;
 		int w = width + 10;
 		int tx = Math.min(mouseX + 10, screen.width - w - 2);
 		int ty = Math.min(mouseY + 10, screen.height - h - 2);
@@ -273,11 +296,9 @@ public class PcOverlay {
 		Theme.outline(g, tx, ty, w, h,
 				info.category() != Category.NONE ? info.category().color : (info.shiny() ? GOLD : Theme.ACCENT));
 		int y = ty + 4;
-		for (String line : lines) {
-			if (line != null) {
-				g.drawString(font, line, tx + 5, y, Theme.TEXT, false);
-				y += 11;
-			}
+		for (int i = 0; i < lines.size(); i++) {
+			g.drawString(font, lines.get(i), tx + 5, y, colors.get(i), false);
+			y += 11;
 		}
 	}
 

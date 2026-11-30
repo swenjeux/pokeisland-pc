@@ -93,9 +93,25 @@ final class CobblemonBridge {
 		}
 
 		Object labelsObj = callOrNull(species, "getLabels");
+		String speciesId = String.valueOf(callOrNull(species, "getResourceIdentifier"));
+		Object form = callOrNull(pokemon, "getForm");
+		String formName = form == null ? "" : String.valueOf(callOrNull(form, "getName"));
+
 		Category category = detectCategory(labelsObj);
-		logDiagnostic(pokemon, species, labelsObj);
-		return new PokemonInfo(name, dex, shiny, level, nickname, ball, ballId, category);
+		String debug = speciesId + " | forme=" + formName + " | etiquettes=" + labelsObj
+				+ " | aspects=" + callOrNull(pokemon, "getAspects")
+				+ " | donnees=" + shortData(callOrNull(pokemon, "getPersistentData"))
+				+ " | pokeball=" + ballId;
+		return new PokemonInfo(name, dex, shiny, level, nickname, ball, ballId, category, debug);
+	}
+
+	/** Données perso du Pokémon, sans les coordonnées du pâturage (inutiles ici). */
+	private static String shortData(Object data) {
+		String s = String.valueOf(data).replaceAll("pokeisland_pasture_[a-z]+:[^,}]*,?", "");
+		if (s.equals("{}") || s.equals("{,}")) {
+			return "{}";
+		}
+		return s.length() > 200 ? s.substring(0, 200) + "..." : s;
 	}
 
 	/** Catégorie d'après les étiquettes Cobblemon (fusions et événements : pas encore gérés). */
@@ -120,33 +136,6 @@ final class CobblemonBridge {
 			return Category.PARADOX;
 		}
 		return Category.NONE;
-	}
-
-	private static final java.util.Set<String> DIAG_SEEN = new java.util.HashSet<>();
-
-	/**
-	 * Écrit une fois par espèce/forme, dans logs/latest.log, les informations qui permettront de repérer
-	 * les fusions et les Pokémon événement (identifiant de l'espèce, étiquettes, aspects, données perso).
-	 */
-	private static void logDiagnostic(Object pokemon, Object species, Object labels) {
-		try {
-			Object id = callOrNull(species, "getResourceIdentifier");
-			Object form = callOrNull(pokemon, "getForm");
-			Object formName = form == null ? null : callOrNull(form, "getName");
-			String key = id + "|" + formName + "|" + labels;
-			if (DIAG_SEEN.size() >= 400 || !DIAG_SEEN.add(key)) {
-				return;
-			}
-			Object aspects = callOrNull(pokemon, "getAspects");
-			String data = String.valueOf(callOrNull(pokemon, "getPersistentData"));
-			if (data.length() > 300) {
-				data = data.substring(0, 300) + "...";
-			}
-			PokeIslandPcUi.LOGGER.info("[PokéIsland PC UI] [diag] espece={} forme={} etiquettes={} aspects={} donnees={}",
-					id, formName, labels, aspects, data);
-		} catch (Throwable ignored) {
-			// le diagnostic ne doit jamais gêner l'affichage
-		}
 	}
 
 	/** « cobblemon:poke_ball » -> « Poké Ball » (nom traduit du jeu si disponible, sinon mise en forme). */
