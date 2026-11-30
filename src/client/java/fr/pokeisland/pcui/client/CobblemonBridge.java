@@ -3,8 +3,11 @@ package fr.pokeisland.pcui.client;
 import fr.pokeisland.pcui.PokeIslandPcUi;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -134,7 +137,7 @@ final class CobblemonBridge {
 				+ " | pokeball=" + ballId;
 		Object uuid = callOrNull(pokemon, "getUuid");
 		return new PokemonInfo(name, dex, shiny, level, nickname, ball, ballId, category, debug,
-				uuid instanceof UUID u ? u : null);
+				uuid instanceof UUID u ? u : null, pokemon);
 	}
 
 	private static Set<String> lowerSet(Object collection) {
@@ -185,38 +188,103 @@ final class CobblemonBridge {
 
 	// ------------------------------------------------------------ déplacements
 
-	/**
-	 * Envoie au serveur : Pokémon du PC -> équipe.
-	 * @return null si l'ordre est parti, sinon un message d'erreur à afficher.
-	 */
-	static String moveToParty(UUID pokemon, int box, int pcSlot, int partySlot) {
+	private interface PacketAction {
+		Object build() throws Exception;
+	}
+
+	/** Construit puis envoie un paquet. @return null si l'ordre est parti, sinon un message d'erreur à afficher. */
+	private static String sendAction(String what, PacketAction action) {
 		try {
-			Object pcPos = newPosition(CLS_PC_POSITION, box, pcSlot);
-			Object partyPos = newPosition(CLS_PARTY_POSITION, partySlot);
-			Object packet = buildPacket("MovePCPokemonToPartyPacket", pokemon, pcPos, partyPos);
-			send(packet);
+			send(action.build());
 			return null;
 		} catch (Throwable t) {
-			fail("Déplacement PC -> équipe impossible", t);
+			fail("Déplacement " + what + " impossible", t);
 			return "Déplacement impossible (voir logs/latest.log).";
 		}
 	}
 
-	/**
-	 * Envoie au serveur : Pokémon de l'équipe -> PC.
-	 * @return null si l'ordre est parti, sinon un message d'erreur à afficher.
-	 */
+	/** PC -> équipe (place libre). */
+	static String moveToParty(UUID pokemon, int box, int pcSlot, int partySlot) {
+		return sendAction("PC -> équipe", () -> buildPacket("MovePCPokemonToPartyPacket", pokemon,
+				newPosition(CLS_PC_POSITION, box, pcSlot), newPosition(CLS_PARTY_POSITION, partySlot)));
+	}
+
+	/** Équipe -> PC (place libre). */
 	static String moveToPc(UUID pokemon, int partySlot, int box, int pcSlot) {
-		try {
-			Object partyPos = newPosition(CLS_PARTY_POSITION, partySlot);
-			Object pcPos = newPosition(CLS_PC_POSITION, box, pcSlot);
-			Object packet = buildPacket("MovePartyPokemonToPCPacket", pokemon, partyPos, pcPos);
-			send(packet);
-			return null;
-		} catch (Throwable t) {
-			fail("Déplacement équipe -> PC impossible", t);
-			return "Déplacement impossible (voir logs/latest.log).";
+		return sendAction("équipe -> PC", () -> buildPacket("MovePartyPokemonToPCPacket", pokemon,
+				newPosition(CLS_PARTY_POSITION, partySlot), newPosition(CLS_PC_POSITION, box, pcSlot)));
+	}
+
+	/** PC -> PC (autre case, éventuellement autre boîte). */
+	static String movePcToPc(UUID pokemon, int fromBox, int fromSlot, int toBox, int toSlot) {
+		return sendAction("PC -> PC", () -> buildPacket("MovePCPokemonPacket", pokemon,
+				newPosition(CLS_PC_POSITION, fromBox, fromSlot), newPosition(CLS_PC_POSITION, toBox, toSlot)));
+	}
+
+	/** Équipe -> équipe (changement d'ordre). */
+	static String movePartyToParty(UUID pokemon, int fromSlot, int toSlot) {
+		return sendAction("équipe -> équipe", () -> buildPacket("MovePartyPokemonPacket", pokemon,
+				newPosition(CLS_PARTY_POSITION, fromSlot), newPosition(CLS_PARTY_POSITION, toSlot)));
+	}
+
+	/** Échange un Pokémon de l'équipe avec un Pokémon du PC. */
+	static String swapPartyAndPc(UUID partyPokemon, int partySlot, UUID pcPokemon, int box, int pcSlot) {
+		return sendAction("échange équipe <-> PC", () -> buildSwapPacket(
+				partyPokemon, newPosition(CLS_PARTY_POSITION, partySlot),
+				pcPokemon, newPosition(CLS_PC_POSITION, box, pcSlot)));
+	}
+
+	/**
+	 * Le paquet d'échange a deux identifiants : on regarde le NOM des champs de la classe (partyPokemonID,
+	 * pcPokemonID...) pour savoir lequel va où, car leur ordre n'est pas garanti.
+	 */
+	private static Object buildSwapPacket(UUID partyId, Object partyPos, UUID pcId, Object pcPos) throws Exception {
+		Class<?> cls = findPacketClass("SwapPCPartyPokemonPacket");
+		List<Field> fields = new ArrayList<>();
+		for (Field f : cls.getDeclaredFields()) {
+			if (!Modifier.isStatic(f.getModifiers())) {
+				fields.add(f);
+			}
 		}
+		for (Constructor<?> k : cls.getConstructors()) {
+			Class<?>[] types = k.getParameterTypes();
+			if (types.length != fields.size()) {
+				continue;
+			}
+			Object[] args = new Object[types.length];
+			boolean ok = true;
+			int uuidCount = 0;
+			for (int i = 0; i < types.length && ok; i++) {
+				String n = fields.get(i).getName().toLowerCase(Locale.ROOT);
+				if (types[i] == UUID.class) {
+					args[i] = n.contains("party") ? partyId : n.contains("pc") ? pcId : (uuidCount == 0 ? partyId : pcId);
+					uuidCount++;
+				} else if (types[i].isInstance(partyPos)) {
+					args[i] = partyPos;
+				} else if (types[i].isInstance(pcPos)) {
+					args[i] = pcPos;
+				} else {
+					ok = false;
+				}
+			}
+			if (ok) {
+				return k.newInstance(args);
+			}
+		}
+		throw new NoSuchMethodException("Aucun constructeur compatible dans " + cls.getName()
+				+ " ; champs : " + fields + " ; constructeurs : " + Arrays.toString(cls.getConstructors()));
+	}
+
+	private static Class<?> findPacketClass(String simpleName) throws ClassNotFoundException {
+		StringBuilder tried = new StringBuilder();
+		for (String pkg : new String[]{PKG_PACKETS + "pc.", PKG_PACKETS, PKG_PACKETS + "party."}) {
+			try {
+				return Class.forName(pkg + simpleName);
+			} catch (ClassNotFoundException e) {
+				tried.append(pkg).append(simpleName).append(" (absent) ");
+			}
+		}
+		throw new ClassNotFoundException("Paquet introuvable : " + tried);
 	}
 
 	/** Construit une position (PCPosition ou PartyPosition) à partir de nombres entiers. */
@@ -246,43 +314,32 @@ final class CobblemonBridge {
 	 * (l'ordre des paramètres n'a donc pas d'importance).
 	 */
 	private static Object buildPacket(String simpleName, Object... pool) throws Exception {
-		String[] packages = {PKG_PACKETS + "pc.", PKG_PACKETS, PKG_PACKETS + "party."};
-		StringBuilder tried = new StringBuilder();
-		for (String pkg : packages) {
-			Class<?> cls;
-			try {
-				cls = Class.forName(pkg + simpleName);
-			} catch (ClassNotFoundException e) {
-				tried.append(pkg).append(simpleName).append(" (absent) ");
+		Class<?> cls = findPacketClass(simpleName);
+		for (Constructor<?> k : cls.getConstructors()) {
+			Class<?>[] types = k.getParameterTypes();
+			if (types.length != pool.length) {
 				continue;
 			}
-			for (Constructor<?> k : cls.getConstructors()) {
-				Class<?>[] types = k.getParameterTypes();
-				if (types.length != pool.length) {
-					continue;
-				}
-				boolean[] used = new boolean[pool.length];
-				Object[] args = new Object[types.length];
-				boolean ok = true;
-				for (int i = 0; i < types.length && ok; i++) {
-					ok = false;
-					for (int j = 0; j < pool.length; j++) {
-						if (!used[j] && wrap(types[i]).isInstance(pool[j])) {
-							used[j] = true;
-							args[i] = pool[j];
-							ok = true;
-							break;
-						}
+			boolean[] used = new boolean[pool.length];
+			Object[] args = new Object[types.length];
+			boolean ok = true;
+			for (int i = 0; i < types.length && ok; i++) {
+				ok = false;
+				for (int j = 0; j < pool.length; j++) {
+					if (!used[j] && wrap(types[i]).isInstance(pool[j])) {
+						used[j] = true;
+						args[i] = pool[j];
+						ok = true;
+						break;
 					}
 				}
-				if (ok) {
-					return k.newInstance(args);
-				}
 			}
-			throw new NoSuchMethodException("Aucun constructeur compatible dans " + cls.getName()
-					+ " ; constructeurs : " + Arrays.toString(cls.getConstructors()));
+			if (ok) {
+				return k.newInstance(args);
+			}
 		}
-		throw new ClassNotFoundException("Paquet introuvable : " + tried);
+		throw new NoSuchMethodException("Aucun constructeur compatible dans " + cls.getName()
+				+ " ; constructeurs : " + Arrays.toString(cls.getConstructors()));
 	}
 
 	private static Class<?> wrap(Class<?> c) {
@@ -315,6 +372,129 @@ final class CobblemonBridge {
 			}
 		}
 		throw new NoSuchMethodException("Impossible d'envoyer le paquet " + packet.getClass().getName());
+	}
+
+	// ----------------------------------------------------------------- détails
+
+	private static final String[] STAT_NAMES = {"HP", "ATTACK", "DEFENCE", "SPECIAL_ATTACK", "SPECIAL_DEFENCE", "SPEED"};
+
+	/** Lit les détails (types, nature, talent, objet, IV, EV, attaques). Ne plante jamais. */
+	static Details readDetails(Object pokemon) {
+		int[] ivs = new int[6];
+		int[] evs = new int[6];
+		Arrays.fill(ivs, -1);
+		Arrays.fill(evs, -1);
+		try {
+			Object ivObj = callOrNull(pokemon, "getIvs");
+			Object evObj = callOrNull(pokemon, "getEvs");
+			Class<?> statsClass = Class.forName("com.cobblemon.mod.common.api.pokemon.stats.Stats");
+			for (int i = 0; i < 6; i++) {
+				Object stat = null;
+				for (Object constant : statsClass.getEnumConstants()) {
+					if (((Enum<?>) constant).name().equals(STAT_NAMES[i])) {
+						stat = constant;
+					}
+				}
+				if (stat != null) {
+					ivs[i] = statValue(ivObj, stat);
+					evs[i] = statValue(evObj, stat);
+				}
+			}
+		} catch (Throwable ignored) {
+			// valeurs restent à -1 (affichées « ? »)
+		}
+
+		Object species = callOrNull(pokemon, "getSpecies");
+		String types = typeName(callOrNull(species, "getPrimaryType"));
+		String second = typeName(callOrNull(species, "getSecondaryType"));
+		if (second != null) {
+			types = (types == null ? "?" : types) + " / " + second;
+		}
+
+		String gender = switch (String.valueOf(callOrNull(pokemon, "getGender")).toUpperCase(Locale.ROOT)) {
+			case "MALE" -> "Mâle";
+			case "FEMALE" -> "Femelle";
+			case "GENDERLESS" -> "Sans genre";
+			default -> "?";
+		};
+
+		String heldItem = "Aucun";
+		Object stack = callOrNull(pokemon, "heldItem");
+		if (stack instanceof ItemStack item && !item.isEmpty()) {
+			heldItem = item.getHoverName().getString();
+		}
+
+		List<String> moves = new ArrayList<>();
+		Object moveSet = callOrNull(pokemon, "getMoveSet");
+		Object moveList = moveSet == null ? null : callOrNull(moveSet, "getMoves");
+		if (moveList instanceof List<?> list) {
+			for (Object move : list) {
+				if (move != null) {
+					moves.add(translatedName(move));
+				}
+			}
+		}
+
+		return new Details(types == null ? "?" : types, gender,
+				translatedName(callOrNull(pokemon, "getNature")),
+				translatedName(callOrNull(pokemon, "getAbility")),
+				heldItem, ivs, evs, moves);
+	}
+
+	/** Valeur d'une statistique (IV ou EV), ou -1 si illisible. */
+	private static int statValue(Object stats, Object stat) {
+		if (stats == null) {
+			return -1;
+		}
+		for (String name : new String[]{"getOrDefault", "get"}) {
+			for (Method m : stats.getClass().getMethods()) {
+				if (m.getName().equals(name) && m.getParameterCount() == 1 && m.getParameterTypes()[0].isInstance(stat)) {
+					try {
+						Object value = m.invoke(stats, stat);
+						if (value instanceof Number n) {
+							return n.intValue();
+						}
+					} catch (Throwable ignored) {
+						// on essaie la méthode suivante
+					}
+				}
+			}
+		}
+		return -1;
+	}
+
+	private static String typeName(Object type) {
+		if (type == null) {
+			return null;
+		}
+		return translatedName(type);
+	}
+
+	/** Nom affichable d'une nature, d'un talent, d'une attaque ou d'un type (traduit si possible). */
+	private static String translatedName(Object obj) {
+		if (obj == null) {
+			return "?";
+		}
+		Object display = callOrNull(obj, "getDisplayName");
+		if (display instanceof Component c) {
+			return c.getString();
+		}
+		if (display instanceof String key && I18n.exists(key)) {
+			return I18n.get(key);
+		}
+		return prettify(String.valueOf(callOrNull(obj, "getName")));
+	}
+
+	/** « cobblemon:poke_ball » ou « thunder_wave » -> « Poke Ball » / « Thunder Wave ». */
+	private static String prettify(String id) {
+		String path = id.substring(id.indexOf(':') + 1);
+		StringBuilder sb = new StringBuilder();
+		for (String word : path.replace('_', ' ').split(" ")) {
+			if (!word.isEmpty()) {
+				sb.append(Character.toUpperCase(word.charAt(0))).append(word.substring(1)).append(' ');
+			}
+		}
+		return sb.toString().trim();
 	}
 
 	// ------------------------------------------------------------------ outils

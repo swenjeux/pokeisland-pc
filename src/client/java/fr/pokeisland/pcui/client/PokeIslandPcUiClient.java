@@ -32,7 +32,7 @@ public class PokeIslandPcUiClient implements ClientModInitializer {
 			ScreenMouseEvents.allowMouseClick(screen).register((s, mouseX, mouseY, button) ->
 					!overlay.mouseClicked(mouseX, mouseY, button));
 			ScreenMouseEvents.allowMouseRelease(screen).register((s, mouseX, mouseY, button) ->
-					!overlay.isActive());
+					!overlay.mouseReleased(mouseX, mouseY, button));
 			ScreenMouseEvents.allowMouseScroll(screen).register((s, mouseX, mouseY, horizontal, vertical) ->
 					!overlay.mouseScrolled(vertical));
 		});
