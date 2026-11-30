@@ -6,7 +6,15 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Couche dessinée par-dessus le PC de Cobblemon.
@@ -118,7 +126,7 @@ public class PcOverlay {
 		int gridTop = navY + 18 + 8;
 		int availH = y1 - 22 - gridTop;
 		int slotH = Math.max(26, Math.min(40, (availH - (ROWS - 1) * GAP) / ROWS));
-		int slotW = Math.max(40, Math.min(60, (x1 - x0 - 40 - (COLS - 1) * GAP) / COLS));
+		int slotW = Math.max(40, Math.min(70, (x1 - x0 - 40 - (COLS - 1) * GAP) / COLS));
 		int gridW = COLS * slotW + (COLS - 1) * GAP;
 		int gridH = ROWS * slotH + (ROWS - 1) * GAP;
 		int gx = (screen.width - gridW) / 2;
@@ -134,25 +142,38 @@ public class PcOverlay {
 				PokemonInfo info = slots != null && index < slots.size() ? slots.get(index) : null;
 
 				g.fill(sx, sy, sx + slotW, sy + slotH, Theme.SLOT);
-				Theme.outline(g, sx, sy, slotW, slotH, info != null && info.shiny() ? GOLD : Theme.SLOT_BORDER);
 				if (info == null) {
+					Theme.outline(g, sx, sy, slotW, slotH, Theme.SLOT_BORDER);
 					continue;
 				}
-				// Nom en haut à gauche (réduit si trop long), étincelle shiny en haut à droite.
+				// Cadre : couleur de la catégorie (double trait), sinon doré si shiny, sinon normal.
+				if (info.category() != Category.NONE) {
+					Theme.outline(g, sx, sy, slotW, slotH, info.category().color);
+					Theme.outline(g, sx + 1, sy + 1, slotW - 2, slotH - 2, info.category().color);
+				} else {
+					Theme.outline(g, sx, sy, slotW, slotH, info.shiny() ? GOLD : Theme.SLOT_BORDER);
+				}
+				// Haut : nom (réduit si trop long), étincelle shiny à droite.
 				float nameScale = 0.85F;
-				int nameRoom = slotW - 8 - (info.shiny() ? 13 : 0);
+				int nameRoom = slotW - 8 - (info.shiny() ? 12 : 0);
 				String name = font.plainSubstrByWidth(info.displayName(), (int) (nameRoom / nameScale));
 				drawScaled(g, font, name, sx + 4, sy + 4, nameScale, Theme.TEXT);
 				if (info.shiny()) {
 					drawSparkle(g, sx + slotW - 10, sy + 4);
 				}
-				// Bas de la case : numéro de Pokédex à gauche, niveau à droite.
-				float smallScale = 0.7F;
-				int bottomY = sy + slotH - 4 - (int) Math.ceil(font.lineHeight * smallScale);
-				drawScaled(g, font, info.dexLabel(), sx + 4, bottomY, smallScale, Theme.MUTED);
+				// Bas : icône de Pokéball, badge du numéro de Pokédex, niveau à droite.
+				float small = 0.65F;
+				int rowTop = sy + slotH - 3 - 9;
+				drawBall(g, info.ballId(), sx + 3, rowTop);
+				String dex = info.dexLabel();
+				int badgeX = sx + 3 + 9 + 2;
+				int badgeW = (int) Math.ceil(font.width(dex) * small) + 4;
+				g.fill(badgeX, rowTop + 1, badgeX + badgeW, rowTop + 8, Theme.HEADER);
+				Theme.outline(g, badgeX, rowTop + 1, badgeW, 7, Theme.BORDER);
+				drawScaled(g, font, dex, badgeX + 2, rowTop + 2, small, Theme.TEXT);
 				String level = "Nv." + info.level();
-				int levelX = sx + slotW - 4 - (int) Math.ceil(font.width(level) * smallScale);
-				drawScaled(g, font, level, levelX, bottomY, smallScale, Theme.MUTED);
+				int levelX = sx + slotW - 3 - (int) Math.ceil(font.width(level) * small);
+				drawScaled(g, font, level, levelX, rowTop + 2, small, Theme.MUTED);
 				if (mouseX >= sx && mouseX < sx + slotW && mouseY >= sy && mouseY < sy + slotH) {
 					hovered = info;
 				}
@@ -181,6 +202,37 @@ public class PcOverlay {
 		g.pose().popPose();
 	}
 
+	private static final Map<String, ItemStack> BALL_STACKS = new HashMap<>();
+
+	private static ItemStack findBallStack(String id) {
+		try {
+			ResourceLocation location = ResourceLocation.tryParse(id);
+			if (location == null) {
+				return ItemStack.EMPTY;
+			}
+			Item item = BuiltInRegistries.ITEM.get(location);
+			return item == Items.AIR ? ItemStack.EMPTY : new ItemStack(item);
+		} catch (RuntimeException e) {
+			return ItemStack.EMPTY;
+		}
+	}
+
+	/** Icône de la Pokéball (l'objet du jeu réduit à 9 pixels), ou une mini-ball dessinée si introuvable. */
+	private static void drawBall(GuiGraphics g, String ballId, int x, int y) {
+		ItemStack stack = ballId == null ? ItemStack.EMPTY : BALL_STACKS.computeIfAbsent(ballId, PcOverlay::findBallStack);
+		if (stack.isEmpty()) {
+			g.fill(x + 1, y, x + 8, y + 4, 0xFFE53935);
+			g.fill(x + 1, y + 4, x + 8, y + 8, 0xFFFFFFFF);
+			g.fill(x + 1, y + 4, x + 8, y + 5, 0xFF222222);
+			return;
+		}
+		g.pose().pushPose();
+		g.pose().translate((float) x, (float) y, 0.0F);
+		g.pose().scale(0.5625F, 0.5625F, 1.0F);
+		g.renderItem(stack, 0, 0);
+		g.pose().popPose();
+	}
+
 	/** Petite étincelle dorée (comme sur les shiny) : une grande de 7x7 et une petite de 3x3. */
 	private static void drawSparkle(GuiGraphics g, int x, int y) {
 		int light = 0xFFFFF3B0;
@@ -202,6 +254,7 @@ public class PcOverlay {
 				title,
 				"Niveau " + info.level() + "   " + info.dexLabel(),
 				info.shiny() ? "Shiny" : null,
+				info.category() != Category.NONE ? "Catégorie : " + info.category().label : null,
 				info.ball() != null ? "Pokéball : " + info.ball() : null
 		};
 		int width = 0;
@@ -217,7 +270,8 @@ public class PcOverlay {
 		int tx = Math.min(mouseX + 10, screen.width - w - 2);
 		int ty = Math.min(mouseY + 10, screen.height - h - 2);
 		g.fill(tx, ty, tx + w, ty + h, Theme.HEADER);
-		Theme.outline(g, tx, ty, w, h, info.shiny() ? GOLD : Theme.ACCENT);
+		Theme.outline(g, tx, ty, w, h,
+				info.category() != Category.NONE ? info.category().color : (info.shiny() ? GOLD : Theme.ACCENT));
 		int y = ty + 4;
 		for (String line : lines) {
 			if (line != null) {

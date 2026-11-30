@@ -1,7 +1,8 @@
 package fr.pokeisland.pcui.client;
 
 /** Ce que l'interface sait afficher d'un Pokémon du PC (copie en lecture seule). */
-record PokemonInfo(String species, int dex, boolean shiny, int level, String nickname, String ball) {
+record PokemonInfo(String species, int dex, boolean shiny, int level, String nickname,
+				   String ball, String ballId, Category category) {
 
 	/** Surnom s'il y en a un, sinon nom de l'espèce. */
 	String displayName() {
