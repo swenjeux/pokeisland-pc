@@ -4,34 +4,54 @@ import fr.pokeisland.pcui.PokeIslandPcUi;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 /**
- * Lit le contenu du PC côté client dans Cobblemon.
+ * Lit (et modifie) le PC et l'équipe côté client dans Cobblemon.
  *
  * On passe par la réflexion (appel des méthodes par leur nom) pour que le mod compile sans dépendre
  * du code de Cobblemon, et qu'en cas de différence de version on obtienne un message clair dans les
- * logs au lieu d'un plantage. Tout est en LECTURE SEULE : rien n'est envoyé au serveur.
+ * logs au lieu d'un plantage.
  */
 final class CobblemonBridge {
-	/** Dernier message d'erreur (null si la lecture a fonctionné). */
+	/** Dernier message d'erreur de lecture (null si la lecture a fonctionné). */
 	static String lastError;
+
+	private static final String PKG_PACKETS = "com.cobblemon.mod.common.net.messages.server.storage.";
+	private static final String CLS_PC_POSITION = "com.cobblemon.mod.common.api.storage.pc.PCPosition";
+	private static final String CLS_PARTY_POSITION = "com.cobblemon.mod.common.api.storage.party.PartyPosition";
+
+	/** Aspects qui marquent un Pokémon événement (à compléter avec les autres événements). */
+	private static final Set<String> EVENT_ASPECTS = Set.of("eclipse", "halloween");
 
 	private static boolean failureLogged;
 
 	private CobblemonBridge() {
 	}
 
+	// ---------------------------------------------------------------- lecture
+
+	private static Object clientStorage() throws Exception {
+		Class<?> clientClass = Class.forName("com.cobblemon.mod.common.client.CobblemonClient");
+		Object instance = clientClass.getField("INSTANCE").get(null);
+		return call(instance, "getStorage");
+	}
+
 	/** @return les boîtes (chaque boîte = liste de cases, null = case vide), ou null si illisible. */
 	static List<List<PokemonInfo>> readBoxes() {
 		try {
-			Class<?> clientClass = Class.forName("com.cobblemon.mod.common.client.CobblemonClient");
-			Object instance = clientClass.getField("INSTANCE").get(null);
-			Object storage = call(instance, "getStorage");
-			Object pcStores = call(storage, "getPcStores");
+			Object pcStores = call(clientStorage(), "getPcStores");
 			if (!(pcStores instanceof Map<?, ?> map) || map.isEmpty()) {
 				lastError = "Le serveur n'a pas encore envoyé ton PC.";
 				return null;
@@ -44,28 +64,37 @@ final class CobblemonBridge {
 
 			List<List<PokemonInfo>> result = new ArrayList<>();
 			for (Object box : boxList) {
-				List<PokemonInfo> slots = new ArrayList<>();
-				Object slotsObj = call(box, "getSlots");
-				if (slotsObj instanceof List<?> slotList) {
-					for (Object pokemon : slotList) {
-						slots.add(pokemon == null ? null : readPokemon(pokemon));
-					}
-				}
-				result.add(slots);
+				result.add(readSlots(call(box, "getSlots")));
 			}
 			lastError = null;
 			failureLogged = false;
 			return result;
 		} catch (Throwable t) {
-			Throwable cause = t instanceof java.lang.reflect.InvocationTargetException ite && ite.getCause() != null
-					? ite.getCause() : t;
+			fail("Lecture du PC impossible", t);
 			lastError = "Lecture du PC impossible (voir logs/latest.log).";
-			if (!failureLogged) {
-				failureLogged = true;
-				PokeIslandPcUi.LOGGER.error("[PokéIsland PC UI] Lecture du PC impossible : {}", cause.toString(), cause);
-			}
 			return null;
 		}
+	}
+
+	/** @return les cases de l'équipe (null = case vide), ou null si illisible. */
+	static List<PokemonInfo> readParty() {
+		try {
+			Object party = call(clientStorage(), "getMyParty");
+			return readSlots(call(party, "getSlots"));
+		} catch (Throwable t) {
+			fail("Lecture de l'équipe impossible", t);
+			return null;
+		}
+	}
+
+	private static List<PokemonInfo> readSlots(Object slotsObj) throws Exception {
+		List<PokemonInfo> slots = new ArrayList<>();
+		if (slotsObj instanceof List<?> slotList) {
+			for (Object pokemon : slotList) {
+				slots.add(pokemon == null ? null : readPokemon(pokemon));
+			}
+		}
+		return slots;
 	}
 
 	private static PokemonInfo readPokemon(Object pokemon) throws Exception {
@@ -93,16 +122,56 @@ final class CobblemonBridge {
 		}
 
 		Object labelsObj = callOrNull(species, "getLabels");
+		Object aspectsObj = callOrNull(pokemon, "getAspects");
 		String speciesId = String.valueOf(callOrNull(species, "getResourceIdentifier"));
 		Object form = callOrNull(pokemon, "getForm");
 		String formName = form == null ? "" : String.valueOf(callOrNull(form, "getName"));
 
-		Category category = detectCategory(labelsObj);
+		Category category = detectCategory(labelsObj, aspectsObj);
 		String debug = speciesId + " | forme=" + formName + " | etiquettes=" + labelsObj
-				+ " | aspects=" + callOrNull(pokemon, "getAspects")
+				+ " | aspects=" + aspectsObj
 				+ " | donnees=" + shortData(callOrNull(pokemon, "getPersistentData"))
 				+ " | pokeball=" + ballId;
-		return new PokemonInfo(name, dex, shiny, level, nickname, ball, ballId, category, debug);
+		Object uuid = callOrNull(pokemon, "getUuid");
+		return new PokemonInfo(name, dex, shiny, level, nickname, ball, ballId, category, debug,
+				uuid instanceof UUID u ? u : null);
+	}
+
+	private static Set<String> lowerSet(Object collection) {
+		Set<String> set = new HashSet<>();
+		if (collection instanceof Collection<?> c) {
+			for (Object o : c) {
+				set.add(String.valueOf(o).toLowerCase(Locale.ROOT));
+			}
+		}
+		return set;
+	}
+
+	/** Catégorie, dans l'ordre : Fusion, Événement, Légendaire, Fabuleux, Ultra-chimère, Paradoxe. */
+	private static Category detectCategory(Object labelsObj, Object aspectsObj) {
+		Set<String> labels = lowerSet(labelsObj);
+		Set<String> aspects = lowerSet(aspectsObj);
+		if (labels.contains("custom")) {
+			return Category.FUSION;
+		}
+		for (String eventAspect : EVENT_ASPECTS) {
+			if (aspects.contains(eventAspect)) {
+				return Category.EVENT;
+			}
+		}
+		if (labels.contains("legendary")) {
+			return Category.LEGENDARY;
+		}
+		if (labels.contains("mythical")) {
+			return Category.MYTHICAL;
+		}
+		if (labels.contains("ultra_beast")) {
+			return Category.ULTRA_BEAST;
+		}
+		if (labels.contains("paradox")) {
+			return Category.PARADOX;
+		}
+		return Category.NONE;
 	}
 
 	/** Données perso du Pokémon, sans les coordonnées du pâturage (inutiles ici). */
@@ -114,28 +183,149 @@ final class CobblemonBridge {
 		return s.length() > 200 ? s.substring(0, 200) + "..." : s;
 	}
 
-	/** Catégorie d'après les étiquettes Cobblemon (fusions et événements : pas encore gérés). */
-	private static Category detectCategory(Object labelsObj) {
-		if (!(labelsObj instanceof java.util.Collection<?> labels)) {
-			return Category.NONE;
+	// ------------------------------------------------------------ déplacements
+
+	/**
+	 * Envoie au serveur : Pokémon du PC -> équipe.
+	 * @return null si l'ordre est parti, sinon un message d'erreur à afficher.
+	 */
+	static String moveToParty(UUID pokemon, int box, int pcSlot, int partySlot) {
+		try {
+			Object pcPos = newPosition(CLS_PC_POSITION, box, pcSlot);
+			Object partyPos = newPosition(CLS_PARTY_POSITION, partySlot);
+			Object packet = buildPacket("MovePCPokemonToPartyPacket", pokemon, pcPos, partyPos);
+			send(packet);
+			return null;
+		} catch (Throwable t) {
+			fail("Déplacement PC -> équipe impossible", t);
+			return "Déplacement impossible (voir logs/latest.log).";
 		}
-		java.util.Set<String> set = new java.util.HashSet<>();
-		for (Object label : labels) {
-			set.add(String.valueOf(label).toLowerCase(java.util.Locale.ROOT));
+	}
+
+	/**
+	 * Envoie au serveur : Pokémon de l'équipe -> PC.
+	 * @return null si l'ordre est parti, sinon un message d'erreur à afficher.
+	 */
+	static String moveToPc(UUID pokemon, int partySlot, int box, int pcSlot) {
+		try {
+			Object partyPos = newPosition(CLS_PARTY_POSITION, partySlot);
+			Object pcPos = newPosition(CLS_PC_POSITION, box, pcSlot);
+			Object packet = buildPacket("MovePartyPokemonToPCPacket", pokemon, partyPos, pcPos);
+			send(packet);
+			return null;
+		} catch (Throwable t) {
+			fail("Déplacement équipe -> PC impossible", t);
+			return "Déplacement impossible (voir logs/latest.log).";
 		}
-		if (set.contains("legendary")) {
-			return Category.LEGENDARY;
+	}
+
+	/** Construit une position (PCPosition ou PartyPosition) à partir de nombres entiers. */
+	private static Object newPosition(String className, int... values) throws Exception {
+		Class<?> cls = Class.forName(className);
+		for (Constructor<?> k : cls.getConstructors()) {
+			Class<?>[] types = k.getParameterTypes();
+			if (types.length != values.length) {
+				continue;
+			}
+			boolean allInts = true;
+			Object[] args = new Object[values.length];
+			for (int i = 0; i < types.length; i++) {
+				allInts &= types[i] == int.class;
+				args[i] = values[i];
+			}
+			if (allInts) {
+				return k.newInstance(args);
+			}
 		}
-		if (set.contains("mythical")) {
-			return Category.MYTHICAL;
+		throw new NoSuchMethodException("Aucun constructeur à " + values.length + " entier(s) dans " + className
+				+ " : " + Arrays.toString(cls.getConstructors()));
+	}
+
+	/**
+	 * Construit un paquet Cobblemon en associant chaque paramètre du constructeur à l'objet du bon type
+	 * (l'ordre des paramètres n'a donc pas d'importance).
+	 */
+	private static Object buildPacket(String simpleName, Object... pool) throws Exception {
+		String[] packages = {PKG_PACKETS + "pc.", PKG_PACKETS, PKG_PACKETS + "party."};
+		StringBuilder tried = new StringBuilder();
+		for (String pkg : packages) {
+			Class<?> cls;
+			try {
+				cls = Class.forName(pkg + simpleName);
+			} catch (ClassNotFoundException e) {
+				tried.append(pkg).append(simpleName).append(" (absent) ");
+				continue;
+			}
+			for (Constructor<?> k : cls.getConstructors()) {
+				Class<?>[] types = k.getParameterTypes();
+				if (types.length != pool.length) {
+					continue;
+				}
+				boolean[] used = new boolean[pool.length];
+				Object[] args = new Object[types.length];
+				boolean ok = true;
+				for (int i = 0; i < types.length && ok; i++) {
+					ok = false;
+					for (int j = 0; j < pool.length; j++) {
+						if (!used[j] && wrap(types[i]).isInstance(pool[j])) {
+							used[j] = true;
+							args[i] = pool[j];
+							ok = true;
+							break;
+						}
+					}
+				}
+				if (ok) {
+					return k.newInstance(args);
+				}
+			}
+			throw new NoSuchMethodException("Aucun constructeur compatible dans " + cls.getName()
+					+ " ; constructeurs : " + Arrays.toString(cls.getConstructors()));
 		}
-		if (set.contains("ultra_beast")) {
-			return Category.ULTRA_BEAST;
+		throw new ClassNotFoundException("Paquet introuvable : " + tried);
+	}
+
+	private static Class<?> wrap(Class<?> c) {
+		if (!c.isPrimitive()) {
+			return c;
 		}
-		if (set.contains("paradox")) {
-			return Category.PARADOX;
+		if (c == int.class) {
+			return Integer.class;
 		}
-		return Category.NONE;
+		if (c == boolean.class) {
+			return Boolean.class;
+		}
+		return Object.class;
+	}
+
+	/** Envoie un paquet au serveur. */
+	private static void send(Object packet) throws Exception {
+		try {
+			call(packet, "sendToServer");
+			return;
+		} catch (NoSuchMethodException ignored) {
+			// pas de méthode sendToServer() sur le paquet : on essaie CobblemonNetwork
+		}
+		Class<?> net = Class.forName("com.cobblemon.mod.common.CobblemonNetwork");
+		Object instance = net.getField("INSTANCE").get(null);
+		for (Method m : net.getMethods()) {
+			if (m.getName().equals("sendToServer") && m.getParameterCount() == 1) {
+				m.invoke(instance, packet);
+				return;
+			}
+		}
+		throw new NoSuchMethodException("Impossible d'envoyer le paquet " + packet.getClass().getName());
+	}
+
+	// ------------------------------------------------------------------ outils
+
+	private static void fail(String what, Throwable t) {
+		Throwable cause = t instanceof InvocationTargetException ite && ite.getCause() != null ? ite.getCause() : t;
+		// Les erreurs de lecture (répétées à chaque rafraîchissement) ne sont écrites qu'une fois ; celles des déplacements, toujours.
+		if (!failureLogged || what.startsWith("Déplacement")) {
+			failureLogged = true;
+			PokeIslandPcUi.LOGGER.error("[PokéIsland PC UI] {} : {}", what, cause.toString(), cause);
+		}
 	}
 
 	/** « cobblemon:poke_ball » -> « Poké Ball » (nom traduit du jeu si disponible, sinon mise en forme). */

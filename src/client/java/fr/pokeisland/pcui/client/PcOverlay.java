@@ -5,7 +5,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
-
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.Item;
@@ -24,7 +23,8 @@ import java.util.Map;
  * on se contente de le recouvrir avec notre interface et de bloquer ses clics tant que
  * la nouvelle interface est active. Le bouton « Interface d'origine » retire simplement la couche.
  *
- * Version 0.2 : affiche les vrais Pokémon, boîte par boîte, en lecture seule.
+ * Version 0.3 : PC + équipe. Un clic sur un Pokémon du PC l'envoie dans l'équipe,
+ * un clic sur un Pokémon de l'équipe l'envoie dans la boîte affichée.
  */
 public class PcOverlay {
 	private static final int GOLD = 0xFFFFD54F;
@@ -32,6 +32,10 @@ public class PcOverlay {
 	private static final int COLS = 6;
 	private static final int ROWS = 5;
 	private static final int GAP = 4;
+	private static final int PARTY_SIZE = 6;
+	private static final int PARTY_GAP = 16;
+	private static final long STATUS_MS = 3000L;
+	private static final long COOLDOWN_MS = 400L;
 
 	/** Mémorisés pendant la session. */
 	private static boolean customUiEnabled = true;
@@ -44,8 +48,21 @@ public class PcOverlay {
 	private final UiButton nextBox = new UiButton(">", () -> changeBox(1));
 
 	private List<List<PokemonInfo>> boxes;
+	private List<PokemonInfo> party;
 	private int frame;
 	private int lastRefresh = -1000;
+
+	private String status;
+	private long statusUntil;
+	private long busyUntil;
+
+	// Mise en page de la dernière image dessinée (sert aussi à retrouver la case cliquée).
+	private int gridX;
+	private int gridY;
+	private int slotW;
+	private int slotH;
+	private int partyX;
+	private int partySlotH;
 
 	public PcOverlay(Screen screen) {
 		this.screen = screen;
@@ -81,6 +98,7 @@ public class PcOverlay {
 		if (frame - lastRefresh >= REFRESH_FRAMES) {
 			lastRefresh = frame;
 			boxes = CobblemonBridge.readBoxes();
+			party = CobblemonBridge.readParty();
 		}
 		if (boxes != null && !boxes.isEmpty()) {
 			currentBox = Math.floorMod(currentBox, boxes.size());
@@ -91,6 +109,11 @@ public class PcOverlay {
 		if (boxes != null && !boxes.isEmpty()) {
 			currentBox = Math.floorMod(currentBox + delta, boxes.size());
 		}
+	}
+
+	private void setStatus(String message) {
+		status = message;
+		statusUntil = System.currentTimeMillis() + STATUS_MS;
 	}
 
 	private void renderCustom(GuiGraphics g, Font font, int mouseX, int mouseY) {
@@ -107,13 +130,30 @@ public class PcOverlay {
 
 		g.fill(x0, y0, x1, y0 + 24, Theme.HEADER);
 		g.drawString(font, "PC PokéIsland", x0 + 10, y0 + 8, Theme.TEXT, false);
+		if (status != null && System.currentTimeMillis() < statusUntil) {
+			g.drawCenteredString(font, status, screen.width / 2, y0 + 8, GOLD);
+		}
 
 		toOriginal.layout(x1 - 138, y0 + 3, 130, 18);
 		toOriginal.render(g, font, mouseX, mouseY);
 
-		// Ligne de navigation entre les boîtes.
+		// Dimensions : équipe à gauche, grille du PC à droite, adaptées à la taille de l'écran.
 		int navY = y0 + 30;
-		int centerX = screen.width / 2;
+		int gridTop = navY + 18 + 8;
+		int availH = y1 - 12 - gridTop;
+		int availW = x1 - x0 - 40;
+		slotH = Math.max(26, Math.min(40, (availH - (ROWS - 1) * GAP) / ROWS));
+		slotW = Math.max(40, Math.min(70, (availW - PARTY_GAP - (COLS - 1) * GAP) / (COLS + 1)));
+		int gridW = COLS * slotW + (COLS - 1) * GAP;
+		int gridH = ROWS * slotH + (ROWS - 1) * GAP;
+		partySlotH = (gridH - (PARTY_SIZE - 1) * GAP) / PARTY_SIZE;
+		int totalW = slotW + PARTY_GAP + gridW;
+		partyX = (screen.width - totalW) / 2;
+		gridX = partyX + slotW + PARTY_GAP;
+		gridY = gridTop;
+
+		// Navigation entre les boîtes, centrée au-dessus de la grille.
+		int centerX = gridX + gridW / 2;
 		prevBox.layout(centerX - 90, navY, 22, 18);
 		nextBox.layout(centerX + 68, navY, 22, 18);
 		prevBox.render(g, font, mouseX, mouseY);
@@ -122,80 +162,91 @@ public class PcOverlay {
 				? "Boîte -"
 				: "Boîte " + (currentBox + 1) + " / " + boxes.size();
 		g.drawCenteredString(font, boxLabel, centerX, navY + 5, Theme.TEXT);
+		g.drawString(font, "Équipe", partyX, navY + 5, Theme.TEXT, false);
 
-		// Dimensions de la grille, adaptées à la taille de l'écran.
-		int gridTop = navY + 18 + 8;
-		int availH = y1 - 22 - gridTop;
-		int slotH = Math.max(26, Math.min(40, (availH - (ROWS - 1) * GAP) / ROWS));
-		int slotW = Math.max(40, Math.min(70, (x1 - x0 - 40 - (COLS - 1) * GAP) / COLS));
-		int gridW = COLS * slotW + (COLS - 1) * GAP;
-		int gridH = ROWS * slotH + (ROWS - 1) * GAP;
-		int gx = (screen.width - gridW) / 2;
-		int gy = gridTop;
-
-		List<PokemonInfo> slots = boxes == null || boxes.isEmpty() ? null : boxes.get(currentBox);
 		PokemonInfo hovered = null;
+		boolean hoveredInParty = false;
+
+		// Équipe (6 cases en colonne).
+		for (int i = 0; i < PARTY_SIZE; i++) {
+			int sy = gridY + i * (partySlotH + GAP);
+			PokemonInfo info = party != null && i < party.size() ? party.get(i) : null;
+			drawCell(g, font, info, partyX, sy, slotW, partySlotH);
+			if (info != null && inside(mouseX, mouseY, partyX, sy, slotW, partySlotH)) {
+				hovered = info;
+				hoveredInParty = true;
+			}
+		}
+
+		// Boîte du PC (6 colonnes x 5 lignes).
+		List<PokemonInfo> slots = boxes == null || boxes.isEmpty() ? null : boxes.get(currentBox);
 		for (int r = 0; r < ROWS; r++) {
 			for (int c = 0; c < COLS; c++) {
-				int sx = gx + c * (slotW + GAP);
-				int sy = gy + r * (slotH + GAP);
+				int sx = gridX + c * (slotW + GAP);
+				int sy = gridY + r * (slotH + GAP);
 				int index = r * COLS + c;
 				PokemonInfo info = slots != null && index < slots.size() ? slots.get(index) : null;
-
-				g.fill(sx, sy, sx + slotW, sy + slotH, Theme.SLOT);
-				if (info == null) {
-					Theme.outline(g, sx, sy, slotW, slotH, Theme.SLOT_BORDER);
-					continue;
-				}
-				// Cadre : couleur de la catégorie (double trait), sinon doré si shiny, sinon normal.
-				if (info.category() != Category.NONE) {
-					Theme.outline(g, sx, sy, slotW, slotH, info.category().color);
-					Theme.outline(g, sx + 1, sy + 1, slotW - 2, slotH - 2, info.category().color);
-				} else {
-					Theme.outline(g, sx, sy, slotW, slotH, info.shiny() ? GOLD : Theme.SLOT_BORDER);
-				}
-				// Haut : nom (réduit si trop long), étincelle shiny à droite.
-				float nameScale = 0.85F;
-				int nameRoom = slotW - 8 - (info.shiny() ? 12 : 0);
-				String name = font.plainSubstrByWidth(info.displayName(), (int) (nameRoom / nameScale));
-				drawScaled(g, font, name, sx + 4, sy + 4, nameScale, Theme.TEXT);
-				if (info.shiny()) {
-					drawSparkle(g, sx + slotW - 10, sy + 4);
-				}
-				// Milieu : nom de la catégorie (si la case est assez haute), dans la couleur du cadre.
-				if (info.category() != Category.NONE && slotH >= 34) {
-					drawScaled(g, font, info.category().label, sx + 4, sy + 14, 0.6F, info.category().color);
-				}
-				// Bas : icône de Pokéball, badge du numéro de Pokédex, niveau à droite.
-				float small = 0.65F;
-				int rowTop = sy + slotH - 3 - 9;
-				drawBall(g, info.ballId(), sx + 3, rowTop);
-				String dex = info.dexLabel();
-				int badgeX = sx + 3 + 9 + 2;
-				int badgeW = (int) Math.ceil(font.width(dex) * small) + 4;
-				g.fill(badgeX, rowTop + 1, badgeX + badgeW, rowTop + 8, Theme.HEADER);
-				Theme.outline(g, badgeX, rowTop + 1, badgeW, 7, Theme.BORDER);
-				drawScaled(g, font, dex, badgeX + 2, rowTop + 2, small, Theme.TEXT);
-				String level = "Nv." + info.level();
-				int levelX = sx + slotW - 3 - (int) Math.ceil(font.width(level) * small);
-				drawScaled(g, font, level, levelX, rowTop + 2, small, Theme.MUTED);
-				if (mouseX >= sx && mouseX < sx + slotW && mouseY >= sy && mouseY < sy + slotH) {
+				drawCell(g, font, info, sx, sy, slotW, slotH);
+				if (info != null && inside(mouseX, mouseY, sx, sy, slotW, slotH)) {
 					hovered = info;
+					hoveredInParty = false;
 				}
 			}
 		}
 
 		if (slots == null) {
 			String msg = CobblemonBridge.lastError != null ? CobblemonBridge.lastError : "Chargement du PC...";
-			g.drawCenteredString(font, msg, centerX, gy + gridH / 2 - 4, Theme.MUTED);
+			g.drawCenteredString(font, msg, centerX, gridY + gridH / 2 - 4, Theme.MUTED);
 		}
-		g.drawCenteredString(font,
-				"Lecture seule : rien n'est envoyé au serveur. Molette ou < > pour changer de boîte.",
-				centerX, y1 - 16, Theme.MUTED);
 
 		if (hovered != null) {
-			renderTooltip(g, font, hovered, mouseX, mouseY);
+			renderTooltip(g, font, hovered, hoveredInParty, mouseX, mouseY);
 		}
+	}
+
+	private static boolean inside(double mx, double my, int x, int y, int w, int h) {
+		return mx >= x && mx < x + w && my >= y && my < y + h;
+	}
+
+	/** Dessine une case (vide ou avec un Pokémon). */
+	private void drawCell(GuiGraphics g, Font font, PokemonInfo info, int sx, int sy, int w, int h) {
+		g.fill(sx, sy, sx + w, sy + h, Theme.SLOT);
+		if (info == null) {
+			Theme.outline(g, sx, sy, w, h, Theme.SLOT_BORDER);
+			return;
+		}
+		// Cadre : couleur de la catégorie (double trait), sinon doré si shiny, sinon normal.
+		if (info.category() != Category.NONE) {
+			Theme.outline(g, sx, sy, w, h, info.category().color);
+			Theme.outline(g, sx + 1, sy + 1, w - 2, h - 2, info.category().color);
+		} else {
+			Theme.outline(g, sx, sy, w, h, info.shiny() ? GOLD : Theme.SLOT_BORDER);
+		}
+		// Haut : nom (réduit si trop long), étincelle shiny à droite.
+		float nameScale = 0.85F;
+		int nameRoom = w - 8 - (info.shiny() ? 12 : 0);
+		String name = font.plainSubstrByWidth(info.displayName(), (int) (nameRoom / nameScale));
+		drawScaled(g, font, name, sx + 4, sy + 4, nameScale, Theme.TEXT);
+		if (info.shiny()) {
+			drawSparkle(g, sx + w - 10, sy + 4);
+		}
+		// Milieu : nom de la catégorie (si la case est assez haute), dans la couleur du cadre.
+		if (info.category() != Category.NONE && h >= 34) {
+			drawScaled(g, font, info.category().label, sx + 4, sy + 14, 0.6F, info.category().color);
+		}
+		// Bas : icône de Pokéball, badge du numéro de Pokédex, niveau à droite.
+		float small = 0.65F;
+		int rowTop = sy + h - 3 - 9;
+		drawBall(g, info.ballId(), sx + 3, rowTop);
+		String dex = info.dexLabel();
+		int badgeX = sx + 3 + 9 + 2;
+		int badgeW = (int) Math.ceil(font.width(dex) * small) + 4;
+		g.fill(badgeX, rowTop + 1, badgeX + badgeW, rowTop + 8, Theme.HEADER);
+		Theme.outline(g, badgeX, rowTop + 1, badgeW, 7, Theme.BORDER);
+		drawScaled(g, font, dex, badgeX + 2, rowTop + 2, small, Theme.TEXT);
+		String level = "Nv." + info.level();
+		int levelX = sx + w - 3 - (int) Math.ceil(font.width(level) * small);
+		drawScaled(g, font, level, levelX, rowTop + 2, small, Theme.MUTED);
 	}
 
 	/** Texte réduit (échelle < 1), dessiné à la position (x, y) en pixels de l'écran. */
@@ -241,17 +292,15 @@ public class PcOverlay {
 	/** Petite étincelle dorée (comme sur les shiny) : une grande de 7x7 et une petite de 3x3. */
 	private static void drawSparkle(GuiGraphics g, int x, int y) {
 		int light = 0xFFFFF3B0;
-		// grande étincelle : branches verticale et horizontale + centre
 		g.fill(x + 3, y, x + 4, y + 7, GOLD);
 		g.fill(x, y + 3, x + 7, y + 4, GOLD);
 		g.fill(x + 2, y + 2, x + 5, y + 5, GOLD);
 		g.fill(x + 3, y + 3, x + 4, y + 4, light);
-		// petite étincelle en bas à gauche
 		g.fill(x - 3, y + 7, x - 2, y + 10, GOLD);
 		g.fill(x - 4, y + 8, x - 1, y + 9, GOLD);
 	}
 
-	private void renderTooltip(GuiGraphics g, Font font, PokemonInfo info, int mouseX, int mouseY) {
+	private void renderTooltip(GuiGraphics g, Font font, PokemonInfo info, boolean inParty, int mouseX, int mouseY) {
 		String title = info.nickname() != null && !info.nickname().isBlank()
 				? info.nickname() + " (" + info.species() + ")"
 				: info.species();
@@ -273,6 +322,8 @@ public class PcOverlay {
 			lines.add("Pokéball : " + info.ball());
 			colors.add(Theme.TEXT);
 		}
+		lines.add(inParty ? "Clic : envoyer dans la boîte" : "Clic : envoyer dans l'équipe");
+		colors.add(Theme.ACCENT);
 		if (Screen.hasShiftDown()) {
 			// Détails techniques (utiles pour repérer comment le serveur identifie fusions et événements).
 			for (String part : info.debug().split(" \\| ")) {
@@ -292,6 +343,10 @@ public class PcOverlay {
 		int w = width + 10;
 		int tx = Math.min(mouseX + 10, screen.width - w - 2);
 		int ty = Math.min(mouseY + 10, screen.height - h - 2);
+
+		// L'infobulle est remontée au-dessus des icônes de Pokéball (objets 3D) des cases.
+		g.pose().pushPose();
+		g.pose().translate(0.0F, 0.0F, 1000.0F);
 		g.fill(tx, ty, tx + w, ty + h, Theme.HEADER);
 		Theme.outline(g, tx, ty, w, h,
 				info.category() != Category.NONE ? info.category().color : (info.shiny() ? GOLD : Theme.ACCENT));
@@ -300,7 +355,10 @@ public class PcOverlay {
 			g.drawString(font, lines.get(i), tx + 5, y, colors.get(i), false);
 			y += 11;
 		}
+		g.pose().popPose();
 	}
+
+	// ------------------------------------------------------------------ clics
 
 	/** @return true si le clic est consommé (et ne doit donc pas atteindre le PC d'origine). */
 	public boolean mouseClicked(double mouseX, double mouseY, int button) {
@@ -319,9 +377,118 @@ public class PcOverlay {
 					nextBox.click();
 					return true;
 				}
+				handleSlotClick(mouseX, mouseY);
 			}
 		}
 		return customUiEnabled;
+	}
+
+	private void handleSlotClick(double mouseX, double mouseY) {
+		for (int i = 0; i < PARTY_SIZE; i++) {
+			int sy = gridY + i * (partySlotH + GAP);
+			if (inside(mouseX, mouseY, partyX, sy, slotW, partySlotH)) {
+				partyClicked(i);
+				return;
+			}
+		}
+		for (int r = 0; r < ROWS; r++) {
+			for (int c = 0; c < COLS; c++) {
+				int sx = gridX + c * (slotW + GAP);
+				int sy = gridY + r * (slotH + GAP);
+				if (inside(mouseX, mouseY, sx, sy, slotW, slotH)) {
+					pcClicked(r * COLS + c);
+					return;
+				}
+			}
+		}
+	}
+
+	/** Clic sur un Pokémon du PC : il part dans la première place libre de l'équipe. */
+	private void pcClicked(int index) {
+		if (boxes == null || boxes.isEmpty() || party == null) {
+			setStatus("Données pas encore chargées.");
+			return;
+		}
+		List<PokemonInfo> slots = boxes.get(currentBox);
+		PokemonInfo info = index < slots.size() ? slots.get(index) : null;
+		if (info == null) {
+			return;
+		}
+		if (info.uuid() == null) {
+			setStatus("Ce Pokémon n'a pas pu être lu.");
+			return;
+		}
+		int free = firstFree(party, PARTY_SIZE);
+		if (free < 0) {
+			setStatus("Ton équipe est pleine.");
+			return;
+		}
+		if (!canSend()) {
+			return;
+		}
+		String error = CobblemonBridge.moveToParty(info.uuid(), currentBox, index, free);
+		afterSend(error, info.displayName() + " envoyé dans l'équipe");
+	}
+
+	/** Clic sur un Pokémon de l'équipe : il part dans la première place libre de la boîte affichée. */
+	private void partyClicked(int index) {
+		if (boxes == null || boxes.isEmpty() || party == null) {
+			setStatus("Données pas encore chargées.");
+			return;
+		}
+		PokemonInfo info = index < party.size() ? party.get(index) : null;
+		if (info == null) {
+			return;
+		}
+		if (info.uuid() == null) {
+			setStatus("Ce Pokémon n'a pas pu être lu.");
+			return;
+		}
+		int count = 0;
+		for (PokemonInfo p : party) {
+			if (p != null) {
+				count++;
+			}
+		}
+		if (count <= 1) {
+			setStatus("Garde au moins un Pokémon dans ton équipe.");
+			return;
+		}
+		int free = firstFree(boxes.get(currentBox), COLS * ROWS);
+		if (free < 0) {
+			setStatus("Cette boîte est pleine : change de boîte.");
+			return;
+		}
+		if (!canSend()) {
+			return;
+		}
+		String error = CobblemonBridge.moveToPc(info.uuid(), index, currentBox, free);
+		afterSend(error, info.displayName() + " envoyé dans la boîte " + (currentBox + 1));
+	}
+
+	/** Première case libre parmi les {@code size} premières, ou -1. */
+	private static int firstFree(List<PokemonInfo> slots, int size) {
+		for (int i = 0; i < size; i++) {
+			if (i >= slots.size() || slots.get(i) == null) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	/** Évite d'envoyer plusieurs ordres d'affilée avant que le serveur ait répondu. */
+	private boolean canSend() {
+		long now = System.currentTimeMillis();
+		if (now < busyUntil) {
+			return false;
+		}
+		busyUntil = now + COOLDOWN_MS;
+		return true;
+	}
+
+	private void afterSend(String error, String successMessage) {
+		setStatus(error != null ? error : successMessage);
+		lastRefresh = frame - 1000;
 	}
 
 	/** @return true si la molette est consommée (changement de boîte). */

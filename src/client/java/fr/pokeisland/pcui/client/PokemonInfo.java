@@ -1,8 +1,10 @@
 package fr.pokeisland.pcui.client;
 
-/** Ce que l'interface sait afficher d'un Pokémon du PC (copie en lecture seule). */
+import java.util.UUID;
+
+/** Ce que l'interface sait afficher d'un Pokémon du PC ou de l'équipe (copie en lecture seule). */
 record PokemonInfo(String species, int dex, boolean shiny, int level, String nickname,
-				   String ball, String ballId, Category category, String debug) {
+				   String ball, String ballId, Category category, String debug, UUID uuid) {
 
 	/** Surnom s'il y en a un, sinon nom de l'espèce. */
 	String displayName() {
