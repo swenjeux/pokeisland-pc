@@ -6,20 +6,37 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 
+import java.util.List;
+
 /**
  * Couche dessinée par-dessus le PC de Cobblemon.
  *
  * Le PC d'origine reste l'écran réellement ouvert (il gère les paquets, la fermeture, etc.) :
  * on se contente de le recouvrir avec notre interface et de bloquer ses clics tant que
  * la nouvelle interface est active. Le bouton « Interface d'origine » retire simplement la couche.
+ *
+ * Version 0.2 : affiche les vrais Pokémon, boîte par boîte, en lecture seule.
  */
 public class PcOverlay {
-	/** Mémorisé pendant la session : true = nouvelle interface, false = interface d'origine. */
+	private static final int GOLD = 0xFFFFD54F;
+	private static final int REFRESH_FRAMES = 10;
+	private static final int COLS = 6;
+	private static final int ROWS = 5;
+	private static final int GAP = 4;
+
+	/** Mémorisés pendant la session. */
 	private static boolean customUiEnabled = true;
+	private static int currentBox = 0;
 
 	private final Screen screen;
 	private final UiButton toOriginal = new UiButton("Interface d'origine", () -> customUiEnabled = false);
 	private final UiButton toCustom = new UiButton("Nouveau design", () -> customUiEnabled = true);
+	private final UiButton prevBox = new UiButton("<", () -> changeBox(-1));
+	private final UiButton nextBox = new UiButton(">", () -> changeBox(1));
+
+	private List<List<PokemonInfo>> boxes;
+	private int frame;
+	private int lastRefresh = -1000;
 
 	public PcOverlay(Screen screen) {
 		this.screen = screen;
@@ -50,7 +67,26 @@ public class PcOverlay {
 		}
 	}
 
+	private void refreshIfNeeded() {
+		frame++;
+		if (frame - lastRefresh >= REFRESH_FRAMES) {
+			lastRefresh = frame;
+			boxes = CobblemonBridge.readBoxes();
+		}
+		if (boxes != null && !boxes.isEmpty()) {
+			currentBox = Math.floorMod(currentBox, boxes.size());
+		}
+	}
+
+	private void changeBox(int delta) {
+		if (boxes != null && !boxes.isEmpty()) {
+			currentBox = Math.floorMod(currentBox + delta, boxes.size());
+		}
+	}
+
 	private void renderCustom(GuiGraphics g, Font font, int mouseX, int mouseY) {
+		refreshIfNeeded();
+
 		int margin = 10;
 		int x0 = margin;
 		int y0 = margin;
@@ -66,36 +102,132 @@ public class PcOverlay {
 		toOriginal.layout(x1 - 138, y0 + 3, 130, 18);
 		toOriginal.render(g, font, mouseX, mouseY);
 
-		// Aperçu de la grille d'une boîte (6 colonnes x 5 lignes), vide pour l'instant.
-		int cols = 6;
-		int rows = 5;
-		int slot = 30;
-		int gap = 4;
-		int gridW = cols * slot + (cols - 1) * gap;
-		int gridH = rows * slot + (rows - 1) * gap;
+		// Ligne de navigation entre les boîtes.
+		int navY = y0 + 30;
+		int centerX = screen.width / 2;
+		prevBox.layout(centerX - 90, navY, 22, 18);
+		nextBox.layout(centerX + 68, navY, 22, 18);
+		prevBox.render(g, font, mouseX, mouseY);
+		nextBox.render(g, font, mouseX, mouseY);
+		String boxLabel = boxes == null || boxes.isEmpty()
+				? "Boîte -"
+				: "Boîte " + (currentBox + 1) + " / " + boxes.size();
+		g.drawCenteredString(font, boxLabel, centerX, navY + 5, Theme.TEXT);
+
+		// Dimensions de la grille, adaptées à la taille de l'écran.
+		int gridTop = navY + 18 + 8;
+		int availH = y1 - 22 - gridTop;
+		int slotH = Math.max(26, Math.min(40, (availH - (ROWS - 1) * GAP) / ROWS));
+		int slotW = Math.max(40, Math.min(60, (x1 - x0 - 40 - (COLS - 1) * GAP) / COLS));
+		int gridW = COLS * slotW + (COLS - 1) * GAP;
+		int gridH = ROWS * slotH + (ROWS - 1) * GAP;
 		int gx = (screen.width - gridW) / 2;
-		int gy = (screen.height - gridH) / 2;
-		for (int r = 0; r < rows; r++) {
-			for (int c = 0; c < cols; c++) {
-				int sx = gx + c * (slot + gap);
-				int sy = gy + r * (slot + gap);
-				g.fill(sx, sy, sx + slot, sy + slot, Theme.SLOT);
-				Theme.outline(g, sx, sy, slot, slot, Theme.SLOT_BORDER);
+		int gy = gridTop;
+
+		List<PokemonInfo> slots = boxes == null || boxes.isEmpty() ? null : boxes.get(currentBox);
+		PokemonInfo hovered = null;
+		for (int r = 0; r < ROWS; r++) {
+			for (int c = 0; c < COLS; c++) {
+				int sx = gx + c * (slotW + GAP);
+				int sy = gy + r * (slotH + GAP);
+				int index = r * COLS + c;
+				PokemonInfo info = slots != null && index < slots.size() ? slots.get(index) : null;
+
+				g.fill(sx, sy, sx + slotW, sy + slotH, Theme.SLOT);
+				Theme.outline(g, sx, sy, slotW, slotH, info != null && info.shiny() ? GOLD : Theme.SLOT_BORDER);
+				if (info == null) {
+					continue;
+				}
+				String name = font.plainSubstrByWidth(info.displayName(), slotW - 8);
+				g.drawString(font, name, sx + 4, sy + 4, Theme.TEXT, false);
+				g.drawString(font, info.dexLabel() + " Nv." + info.level(), sx + 4, sy + 15, Theme.MUTED, false);
+				if (info.shiny()) {
+					g.drawString(font, "★", sx + slotW - 10, sy + slotH - 12, GOLD, false);
+				}
+				if (mouseX >= sx && mouseX < sx + slotW && mouseY >= sy && mouseY < sy + slotH) {
+					hovered = info;
+				}
 			}
 		}
-		g.drawCenteredString(font, "Aperçu de la grille - version de test (aucun Pokémon affiché pour l'instant)",
-				screen.width / 2, gy - 16, Theme.MUTED);
-		g.drawCenteredString(font, "Clique sur « Interface d'origine » pour utiliser le PC normal.",
-				screen.width / 2, gy + gridH + 12, Theme.MUTED);
+
+		if (slots == null) {
+			String msg = CobblemonBridge.lastError != null ? CobblemonBridge.lastError : "Chargement du PC...";
+			g.drawCenteredString(font, msg, centerX, gy + gridH / 2 - 4, Theme.MUTED);
+		}
+		g.drawCenteredString(font,
+				"Lecture seule : rien n'est envoyé au serveur. Molette ou < > pour changer de boîte.",
+				centerX, y1 - 16, Theme.MUTED);
+
+		if (hovered != null) {
+			renderTooltip(g, font, hovered, mouseX, mouseY);
+		}
+	}
+
+	private void renderTooltip(GuiGraphics g, Font font, PokemonInfo info, int mouseX, int mouseY) {
+		String title = info.nickname() != null && !info.nickname().isBlank()
+				? info.nickname() + " (" + info.species() + ")"
+				: info.species();
+		String[] lines = {
+				title,
+				"Niveau " + info.level() + "   " + info.dexLabel(),
+				info.shiny() ? "Shiny" : null,
+				info.ball() != null ? "Pokéball : " + info.ball() : null
+		};
+		int width = 0;
+		int count = 0;
+		for (String line : lines) {
+			if (line != null) {
+				width = Math.max(width, font.width(line));
+				count++;
+			}
+		}
+		int h = count * 11 + 6;
+		int w = width + 10;
+		int tx = Math.min(mouseX + 10, screen.width - w - 2);
+		int ty = Math.min(mouseY + 10, screen.height - h - 2);
+		g.fill(tx, ty, tx + w, ty + h, Theme.HEADER);
+		Theme.outline(g, tx, ty, w, h, info.shiny() ? GOLD : Theme.ACCENT);
+		int y = ty + 4;
+		for (String line : lines) {
+			if (line != null) {
+				g.drawString(font, line, tx + 5, y, Theme.TEXT, false);
+				y += 11;
+			}
+		}
 	}
 
 	/** @return true si le clic est consommé (et ne doit donc pas atteindre le PC d'origine). */
 	public boolean mouseClicked(double mouseX, double mouseY, int button) {
-		UiButton toggle = customUiEnabled ? toOriginal : toCustom;
-		if (button == 0 && toggle.contains(mouseX, mouseY)) {
-			toggle.click();
-			return true;
+		if (button == 0) {
+			UiButton toggle = customUiEnabled ? toOriginal : toCustom;
+			if (toggle.contains(mouseX, mouseY)) {
+				toggle.click();
+				return true;
+			}
+			if (customUiEnabled) {
+				if (prevBox.contains(mouseX, mouseY)) {
+					prevBox.click();
+					return true;
+				}
+				if (nextBox.contains(mouseX, mouseY)) {
+					nextBox.click();
+					return true;
+				}
+			}
 		}
 		return customUiEnabled;
+	}
+
+	/** @return true si la molette est consommée (changement de boîte). */
+	public boolean mouseScrolled(double vertical) {
+		if (!customUiEnabled) {
+			return false;
+		}
+		if (vertical > 0) {
+			changeBox(-1);
+		} else if (vertical < 0) {
+			changeBox(1);
+		}
+		return true;
 	}
 }
