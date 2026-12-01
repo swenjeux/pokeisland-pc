@@ -11,6 +11,7 @@ final class Theme {
 	static final int ACCENT = 0xFF4FC3F7;
 	static final int BUTTON = 0xFF24406B;
 	static final int BUTTON_HOVER = 0xFF2F5A99;
+	static final int BUTTON_ACTIVE = 0xFF1565C0;
 	static final int BORDER = 0xFF3C5F9E;
 	static final int TEXT = 0xFFFFFFFF;
 	static final int MUTED = 0xFF9FB3D1;

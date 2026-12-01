@@ -8,7 +8,8 @@ import net.minecraft.sounds.SoundEvents;
 
 /** Bouton dessiné à la main, au style de la nouvelle interface. */
 final class UiButton {
-	private final String label;
+	private String label;
+	private boolean active;
 	private final Runnable action;
 	private int x;
 	private int y;
@@ -18,6 +19,15 @@ final class UiButton {
 	UiButton(String label, Runnable action) {
 		this.label = label;
 		this.action = action;
+	}
+
+	void setLabel(String label) {
+		this.label = label;
+	}
+
+	/** Un bouton « actif » (filtre en cours) est dessiné en plus vif. */
+	void setActive(boolean active) {
+		this.active = active;
 	}
 
 	void layout(int x, int y, int w, int h) {
@@ -33,8 +43,8 @@ final class UiButton {
 
 	void render(GuiGraphics g, Font font, int mouseX, int mouseY) {
 		boolean hover = contains(mouseX, mouseY);
-		g.fill(x, y, x + w, y + h, hover ? Theme.BUTTON_HOVER : Theme.BUTTON);
-		Theme.outline(g, x, y, w, h, hover ? Theme.ACCENT : Theme.BORDER);
+		g.fill(x, y, x + w, y + h, hover ? Theme.BUTTON_HOVER : (active ? Theme.BUTTON_ACTIVE : Theme.BUTTON));
+		Theme.outline(g, x, y, w, h, hover || active ? Theme.ACCENT : Theme.BORDER);
 		int textX = x + (w - font.width(label)) / 2;
 		int textY = y + (h - font.lineHeight) / 2 + 1;
 		g.drawString(font, label, textX, textY, Theme.TEXT, false);

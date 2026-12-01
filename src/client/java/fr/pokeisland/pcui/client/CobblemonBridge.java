@@ -237,13 +237,21 @@ final class CobblemonBridge {
 			fail("Lecture d'un Pokémon impossible", t);
 			Object uuid = callOrNull(pokemon, "getUuid");
 			return new PokemonInfo("Illisible", 0, false, 0, null, null, null, Category.NONE,
-					"erreur : " + t, uuid instanceof UUID u ? u : null, pokemon);
+					"erreur : " + t, uuid instanceof UUID u ? u : null, pokemon, "", "Illisible");
 		}
 	}
 
 	private static PokemonInfo readPokemon(Object pokemon) throws Exception {
 		Object species = call(pokemon, "getSpecies");
-		String name = capitalize(String.valueOf(callOrNull(species, "getName")));
+		String englishName = capitalize(String.valueOf(callOrNull(species, "getName")));
+		String name = englishName;
+		Object translatedName = callOrNull(species, "getTranslatedName");
+		if (translatedName instanceof Component component) {
+			String t = component.getString();
+			if (t != null && !t.isBlank() && !t.startsWith("cobblemon.")) {
+				name = t;
+			}
+		}
 		int dex = toInt(callOrNull(species, "getNationalPokedexNumber"));
 		boolean shiny = Boolean.TRUE.equals(callOrNull(pokemon, "getShiny"));
 		int level = toInt(callOrNull(pokemon, "getLevel"));
@@ -277,8 +285,13 @@ final class CobblemonBridge {
 				+ " | donnees=" + shortData(callOrNull(pokemon, "getPersistentData"))
 				+ " | pokeball=" + ballId;
 		Object uuid = callOrNull(pokemon, "getUuid");
+		String types = typeName(callOrNull(species, "getPrimaryType"));
+		String secondType = typeName(callOrNull(species, "getSecondaryType"));
+		if (secondType != null) {
+			types = (types == null ? "" : types + " ") + secondType;
+		}
 		return new PokemonInfo(name, dex, shiny, level, nickname, ball, ballId, category, debug,
-				uuid instanceof UUID u ? u : null, pokemon);
+				uuid instanceof UUID u ? u : null, pokemon, types == null ? "" : types, englishName);
 	}
 
 	private static Set<String> lowerSet(Object collection) {
@@ -429,12 +442,17 @@ final class CobblemonBridge {
 
 	// -------- recherche des classes de paquets (dans le fichier .jar de Cobblemon si le nom a changé)
 
-	private static List<String> packetIndexCache;
+	private static final Map<String, List<String>> JAR_CLASS_CACHE = new HashMap<>();
 
-	/** Liste des classes de paquets « serveur » de Cobblemon, lue directement dans son .jar. */
-	private static List<String> packetIndex() {
-		if (packetIndexCache != null) {
-			return packetIndexCache;
+	/**
+	 * Classes de Cobblemon (hors classes internes) sous un dossier de son .jar, par exemple
+	 * « com.cobblemon.mod.common.client.gui. ». Sert à retrouver des classes dont le nom a pu changer.
+	 */
+	static List<String> jarClasses(String packagePrefix, boolean directOnly) {
+		String cacheKey = packagePrefix + directOnly;
+		List<String> cached = JAR_CLASS_CACHE.get(cacheKey);
+		if (cached != null) {
+			return cached;
 		}
 		List<String> found = new ArrayList<>();
 		try {
@@ -443,10 +461,11 @@ final class CobblemonBridge {
 			if (source != null) {
 				java.nio.file.Path path = java.nio.file.Path.of(source.getLocation().toURI());
 				try (JarFile jar = new JarFile(path.toFile())) {
-					String prefix = PKG_SERVER_PACKETS.replace('.', '/');
+					String prefix = packagePrefix.replace('.', '/');
 					for (JarEntry entry : Collections.list(jar.entries())) {
 						String n = entry.getName();
-						if (n.startsWith(prefix) && n.endsWith(".class") && !n.contains("$")) {
+						if (n.startsWith(prefix) && n.endsWith(".class") && !n.contains("$")
+								&& !(directOnly && n.indexOf('/', prefix.length()) >= 0)) {
 							found.add(n.substring(0, n.length() - ".class".length()).replace('/', '.'));
 						}
 					}
@@ -456,8 +475,13 @@ final class CobblemonBridge {
 			note("Lecture du .jar de Cobblemon impossible : " + t);
 		}
 		Collections.sort(found);
-		packetIndexCache = found;
+		JAR_CLASS_CACHE.put(packagePrefix + directOnly, found);
 		return found;
+	}
+
+	/** Liste des classes de paquets « serveur » de Cobblemon. */
+	private static List<String> packetIndex() {
+		return jarClasses(PKG_SERVER_PACKETS, false);
 	}
 
 	private static Class<?> findPacketClass(String simpleName) throws ClassNotFoundException {
@@ -727,6 +751,28 @@ final class CobblemonBridge {
 		return sb.toString().trim();
 	}
 
+	/** Objet RenderablePokemon (espèce + aspects) d'un Pokémon, utilisé pour dessiner son modèle 3D. */
+	static Object renderableOf(Object pokemon) {
+		Object direct = callOrNull(pokemon, "asRenderablePokemon");
+		if (direct != null) {
+			return direct;
+		}
+		try {
+			Class<?> cls = Class.forName("com.cobblemon.mod.common.pokemon.RenderablePokemon");
+			Object species = callOrNull(pokemon, "getSpecies");
+			Object aspects = callOrNull(pokemon, "getAspects");
+			for (Constructor<?> k : cls.getConstructors()) {
+				Class<?>[] types = k.getParameterTypes();
+				if (types.length == 2 && types[0].isInstance(species) && types[1].isInstance(aspects)) {
+					return k.newInstance(species, aspects);
+				}
+			}
+		} catch (Throwable t) {
+			note("RenderablePokemon impossible à créer : " + t);
+		}
+		return null;
+	}
+
 	// -------------------------------------------------------------- diagnostic
 
 	/** Texte à coller dans la conversation pour comprendre un problème (copié par le bouton « Copier diagnostic »). */
@@ -753,6 +799,7 @@ final class CobblemonBridge {
 		Object screenPc = prop(screen, "pc");
 		sb.append("PC (écran) : ").append(describe(screenPc)).append('\n');
 		sb.append("Erreur PC : ").append(lastError).append('\n');
+		sb.append("Modèles 3D : ").append(ModelRenderer.status()).append('\n');
 
 		List<String> packets = new ArrayList<>();
 		for (String full : packetIndex()) {

@@ -10,11 +10,15 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 
 /**
@@ -26,6 +30,8 @@ import java.util.UUID;
  *
  * Version 0.5 : équipe à gauche, boîte du PC au centre, détails à droite, déplacements par glisser-déposer
  * OU par clic puis clic, bouton « Copier diagnostic », noms d'événements en couleur.
+ * Version 0.6 : recherche (nom, type, Pokéball, niveau...) et filtres (shiny, catégorie, Pokéball).
+ * Version 0.7 : modèles 3D des Pokémon dans les cases et le panneau de détails, recherche avec saut automatique.
  */
 public class PcOverlay {
 	private static final int GOLD = 0xFFFFD54F;
@@ -58,6 +64,21 @@ public class PcOverlay {
 	private final UiButton prevBox = new UiButton("<", () -> changeBox(-1));
 	private final UiButton nextBox = new UiButton(">", () -> changeBox(1));
 	private final UiButton diagButton = new UiButton("Copier diagnostic", this::copyDiagnostic);
+	private final UiButton modelButton = new UiButton("Modèles", ModelRenderer::toggle);
+	private final UiButton shinyButton = new UiButton("Shiny", PcFilter::toggleShiny);
+	private final UiButton categoryButton = new UiButton("Catégorie", PcFilter::cycleCategory);
+	private final UiButton ballButton = new UiButton("Pokéball", () -> PcFilter.cycleBall(allBalls()));
+	private final UiButton clearButton = new UiButton("Effacer", PcFilter::clear);
+	private final UiButton nextResult = new UiButton("Suivant", this::jumpToNextResultBox);
+
+	// Recherche : position du champ, focus clavier et nombre de résultats par boîte.
+	private boolean searchFocused;
+	private int searchX;
+	private int searchY;
+	private int searchW;
+	private int[] boxMatches = new int[0];
+	private int matchTotal;
+	private int countedVersion = -1;
 
 	private List<List<PokemonInfo>> boxes;
 	private List<PokemonInfo> party;
@@ -127,6 +148,7 @@ public class PcOverlay {
 			lastRefresh = frame;
 			boxes = CobblemonBridge.readBoxes(screen);
 			party = CobblemonBridge.readParty(screen);
+			recount();
 		}
 		if (boxes != null && !boxes.isEmpty()) {
 			currentBox = Math.floorMod(currentBox, boxes.size());
@@ -200,6 +222,10 @@ public class PcOverlay {
 
 	private void renderCustom(GuiGraphics g, Font font, int mouseX, int mouseY) {
 		refreshIfNeeded();
+		if (countedVersion != PcFilter.version()) {
+			recount();
+			autoJump();
+		}
 
 		// Le glissement commence quand la souris s'éloigne de quelques pixels, bouton enfoncé.
 		if (dragSource != null && leftDown && !dragging
@@ -222,14 +248,20 @@ public class PcOverlay {
 		toOriginal.render(g, font, mouseX, mouseY);
 		diagButton.layout(x1 - 138 - 8 - 112, y0 + 3, 112, 18);
 		diagButton.render(g, font, mouseX, mouseY);
+		modelButton.setLabel(ModelRenderer.enabled() ? "Modèles : oui" : "Modèles : non");
+		modelButton.setActive(ModelRenderer.enabled());
+		modelButton.layout(x1 - 138 - 8 - 112 - 8 - 94, y0 + 3, 94, 18);
+		modelButton.render(g, font, mouseX, mouseY);
 		if (status != null && System.currentTimeMillis() < statusUntil) {
-			int room = Math.max(40, x1 - 138 - 8 - 112 - 8 - (x0 + 110));
+			int room = Math.max(40, x1 - 138 - 8 - 112 - 8 - 94 - 8 - (x0 + 110));
 			String shown = font.plainSubstrByWidth(status, room);
 			g.drawString(font, shown, x0 + 110, y0 + 8, statusError ? 0xFFFF8A80 : GOLD, false);
 		}
 
 		// Dimensions : équipe à gauche, grille du PC au centre, détails à droite.
-		int navY = y0 + 30;
+		int filterY = y0 + 28;
+		renderFilterRow(g, font, mouseX, mouseY, x0 + 10, filterY, x1 - 10);
+		int navY = filterY + 18 + 6;
 		int gridTop = navY + 18 + 8;
 		int availH = y1 - 12 - gridTop;
 		int availW = x1 - x0 - 40;
@@ -253,7 +285,8 @@ public class PcOverlay {
 		nextBox.render(g, font, mouseX, mouseY);
 		String boxLabel = boxes == null || boxes.isEmpty()
 				? "Boîte -"
-				: "Boîte " + (currentBox + 1) + " / " + boxes.size();
+				: "Boîte " + (currentBox + 1) + " / " + boxes.size()
+				+ (PcFilter.isActive() && currentBox < boxMatches.length ? " (" + boxMatches[currentBox] + ")" : "");
 		g.drawCenteredString(font, boxLabel, centerX, navY + 5, Theme.TEXT);
 		g.drawString(font, party == null ? "Équipe (illisible)" : "Équipe", partyX, navY + 5,
 				party == null ? 0xFFFF8A80 : Theme.TEXT, false);
@@ -270,6 +303,7 @@ public class PcOverlay {
 			int sy = gridY + i * (partySlotH + GAP);
 			PokemonInfo info = partyAt(i);
 			drawCell(g, font, info, partyX, sy, slotW, partySlotH);
+			dimIfFiltered(g, info, partyX, sy, slotW, partySlotH);
 			markCell(g, info, isSource(true, i, -1), dropParty == i, partyX, sy, slotW, partySlotH);
 			if (info != null && inside(mouseX, mouseY, partyX, sy, slotW, partySlotH)) {
 				hovered = info;
@@ -285,6 +319,7 @@ public class PcOverlay {
 				int index = r * COLS + c;
 				PokemonInfo info = pcAt(currentBox, index);
 				drawCell(g, font, info, sx, sy, slotW, slotH);
+				dimIfFiltered(g, info, sx, sy, slotW, slotH);
 				markCell(g, info, isSource(false, index, currentBox), dropPc == index, sx, sy, slotW, slotH);
 				if (info != null && inside(mouseX, mouseY, sx, sy, slotW, slotH)) {
 					hovered = info;
@@ -315,6 +350,180 @@ public class PcOverlay {
 			}
 		} else if (hovered != null) {
 			renderTooltip(g, font, hovered, hoveredInParty, mouseX, mouseY);
+		} else if (inside(mouseX, mouseY, searchX, searchY, searchW, 18)) {
+			renderHint(g, font, mouseX, mouseY, new String[]{
+					"Recherche : nom, type, Pokéball, catégorie, n° de Pokédex",
+					"Niveau : min50 (50 ou plus), max20 (20 ou moins), niv35",
+					"Plusieurs mots : tous doivent correspondre",
+					"Clique ici puis tape. Entrée ou Échap pour finir."});
+		}
+	}
+
+	// ---------------------------------------------------- recherche et filtres
+
+	private void renderFilterRow(GuiGraphics g, Font font, int mouseX, int mouseY, int left, int y, int right) {
+		int gap = 6;
+		int[] w = {150, 48, 120, 120, 58, 84};
+		int fixed = gap * (w.length - 1);
+		int total = fixed;
+		for (int v : w) {
+			total += v;
+		}
+		int avail = right - left;
+		if (total > avail) {
+			float k = (float) (avail - fixed) / (total - fixed);
+			for (int i = 0; i < w.length; i++) {
+				w[i] = Math.max(30, (int) (w[i] * k));
+			}
+		}
+		int x = left;
+		searchX = x;
+		searchY = y;
+		searchW = w[0];
+		drawSearchBox(g, font, x, y, w[0], 18);
+		x += w[0] + gap;
+
+		shinyButton.setLabel(fit(font, "Shiny", w[1]));
+		shinyButton.setActive(PcFilter.shinyOnly());
+		shinyButton.layout(x, y, w[1], 18);
+		shinyButton.render(g, font, mouseX, mouseY);
+		x += w[1] + gap;
+
+		categoryButton.setLabel(fit(font, "Cat. : " + PcFilter.categoryLabel(), w[2]));
+		categoryButton.setActive(PcFilter.categoryActive());
+		categoryButton.layout(x, y, w[2], 18);
+		categoryButton.render(g, font, mouseX, mouseY);
+		x += w[2] + gap;
+
+		ballButton.setLabel(fit(font, "Ball : " + PcFilter.ballLabel(), w[3]));
+		ballButton.setActive(PcFilter.ballActive());
+		ballButton.layout(x, y, w[3], 18);
+		ballButton.render(g, font, mouseX, mouseY);
+		x += w[3] + gap;
+
+		if (PcFilter.isActive()) {
+			clearButton.setLabel(fit(font, "Effacer", w[4]));
+			clearButton.layout(x, y, w[4], 18);
+			clearButton.render(g, font, mouseX, mouseY);
+			x += w[4] + gap;
+			nextResult.setLabel(fit(font, "Suivant (" + matchTotal + ")", w[5]));
+			nextResult.layout(x, y, w[5], 18);
+			nextResult.render(g, font, mouseX, mouseY);
+		}
+	}
+
+	private void drawSearchBox(GuiGraphics g, Font font, int x, int y, int w, int h) {
+		g.fill(x, y, x + w, y + h, 0xFF101A2E);
+		Theme.outline(g, x, y, w, h, searchFocused ? Theme.ACCENT : Theme.BORDER);
+		String text = PcFilter.text();
+		if (text.isEmpty() && !searchFocused) {
+			g.drawString(font, "Rechercher...", x + 5, y + 5, Theme.MUTED, false);
+			return;
+		}
+		String shown = text;
+		while (!shown.isEmpty() && font.width(shown) > w - 14) {
+			shown = shown.substring(1); // on garde la fin du texte visible
+		}
+		g.drawString(font, shown, x + 5, y + 5, Theme.TEXT, false);
+		if (searchFocused && (System.currentTimeMillis() / 500) % 2 == 0) {
+			int caret = x + 5 + font.width(shown);
+			g.fill(caret, y + 3, caret + 1, y + h - 3, Theme.TEXT);
+		}
+	}
+
+	private static String fit(Font font, String text, int width) {
+		return font.width(text) <= width - 8 ? text : font.plainSubstrByWidth(text, width - 8);
+	}
+
+	private void renderHint(GuiGraphics g, Font font, int mouseX, int mouseY, String[] lines) {
+		int width = 0;
+		for (String line : lines) {
+			width = Math.max(width, font.width(line));
+		}
+		int w = width + 10;
+		int h = lines.length * 11 + 6;
+		int tx = Math.min(mouseX + 10, screen.width - w - 2);
+		int ty = Math.min(mouseY + 14, screen.height - h - 2);
+		g.fill(tx, ty, tx + w, ty + h, Theme.HEADER);
+		Theme.outline(g, tx, ty, w, h, Theme.ACCENT);
+		for (int i = 0; i < lines.length; i++) {
+			g.drawString(font, lines[i], tx + 5, ty + 4 + i * 11, i == 0 ? Theme.TEXT : Theme.MUTED, false);
+		}
+	}
+
+	/** Grise les Pokémon qui ne correspondent pas à la recherche. */
+	private static void dimIfFiltered(GuiGraphics g, PokemonInfo info, int x, int y, int w, int h) {
+		if (info != null && PcFilter.isActive() && !PcFilter.matches(info)) {
+			g.pose().pushPose();
+			g.pose().translate(0.0F, 0.0F, 140.0F);
+			try {
+				g.fill(x, y, x + w, y + h, 0xBB0E1626);
+			} finally {
+				g.pose().popPose();
+			}
+		}
+	}
+
+	/** Recompte les résultats de la recherche, boîte par boîte. */
+	private void recount() {
+		countedVersion = PcFilter.version();
+		int n = boxes == null ? 0 : boxes.size();
+		boxMatches = new int[n];
+		matchTotal = 0;
+		if (!PcFilter.isActive() || boxes == null) {
+			return;
+		}
+		for (int b = 0; b < n; b++) {
+			for (PokemonInfo p : boxes.get(b)) {
+				if (p != null && PcFilter.matches(p)) {
+					boxMatches[b]++;
+					matchTotal++;
+				}
+			}
+		}
+	}
+
+	/** Les Pokéballs présentes dans le PC et l'équipe (pour le bouton « Ball »). */
+	private Set<String> allBalls() {
+		Set<String> balls = new TreeSet<>();
+		if (boxes != null) {
+			for (List<PokemonInfo> box : boxes) {
+				for (PokemonInfo p : box) {
+					if (p != null && p.ball() != null) {
+						balls.add(p.ball());
+					}
+				}
+			}
+		}
+		if (party != null) {
+			for (PokemonInfo p : party) {
+				if (p != null && p.ball() != null) {
+					balls.add(p.ball());
+				}
+			}
+		}
+		return balls;
+	}
+
+	/** Après une recherche : si la boîte affichée n'a aucun résultat, on saute à la première boîte qui en a. */
+	private void autoJump() {
+		if (PcFilter.isActive() && matchTotal > 0 && currentBox < boxMatches.length && boxMatches[currentBox] == 0) {
+			jumpToNextResultBox();
+		}
+	}
+
+	/** Va à la prochaine boîte qui contient au moins un résultat. */
+	private void jumpToNextResultBox() {
+		if (boxes == null || boxes.isEmpty() || matchTotal == 0) {
+			setStatus("Aucun résultat dans le PC.");
+			return;
+		}
+		for (int i = 1; i <= boxes.size(); i++) {
+			int b = Math.floorMod(currentBox + i, boxes.size());
+			if (b < boxMatches.length && boxMatches[b] > 0) {
+				currentBox = b;
+				return;
+			}
 		}
 	}
 
@@ -351,14 +560,20 @@ public class PcOverlay {
 	/** Surbrillance : case sélectionnée, case d'origine d'un glissement (assombrie), case visée. */
 	private void markCell(GuiGraphics g, PokemonInfo info, boolean isDragSource, boolean isDropTarget,
 						  int sx, int sy, int w, int h) {
-		if (isDragSource) {
-			g.fill(sx, sy, sx + w, sy + h, 0xA0000000);
-		}
-		if (isDropTarget) {
-			Theme.outline(g, sx - 1, sy - 1, w + 2, h + 2, Theme.ACCENT);
-			Theme.outline(g, sx, sy, w, h, Theme.ACCENT);
-		} else if (info != null && selectedUuid != null && selectedUuid.equals(info.uuid())) {
-			Theme.outline(g, sx - 1, sy - 1, w + 2, h + 2, Theme.TEXT);
+		g.pose().pushPose();
+		g.pose().translate(0.0F, 0.0F, 140.0F); // au-dessus des modèles 3D et des textes
+		try {
+			if (isDragSource) {
+				g.fill(sx, sy, sx + w, sy + h, 0xA0000000);
+			}
+			if (isDropTarget) {
+				Theme.outline(g, sx - 1, sy - 1, w + 2, h + 2, Theme.ACCENT);
+				Theme.outline(g, sx, sy, w, h, Theme.ACCENT);
+			} else if (info != null && selectedUuid != null && selectedUuid.equals(info.uuid())) {
+				Theme.outline(g, sx - 1, sy - 1, w + 2, h + 2, Theme.TEXT);
+			}
+		} finally {
+			g.pose().popPose();
 		}
 	}
 
@@ -376,6 +591,43 @@ public class PcOverlay {
 		} else {
 			Theme.outline(g, sx, sy, w, h, info.shiny() ? GOLD : Theme.SLOT_BORDER);
 		}
+		// Modèle 3D du Pokémon (z + 60), puis les textes et icônes par-dessus (z + 120).
+		boolean model = ModelRenderer.draw(g, info, info.uuid() != null ? info.uuid() : info, sx, sy, w, h);
+		g.pose().pushPose();
+		g.pose().translate(0.0F, 0.0F, 120.0F);
+		try {
+			if (model) {
+				drawCellOverlay(g, font, info, sx, sy, w, h);
+			} else {
+				drawCellText(g, font, info, sx, sy, w, h);
+			}
+		} finally {
+			g.pose().popPose();
+		}
+	}
+
+	/** Infos par-dessus le modèle 3D : niveau en haut à gauche, étincelle shiny, catégorie, Pokéball et Pokédex en bas. */
+	private void drawCellOverlay(GuiGraphics g, Font font, PokemonInfo info, int sx, int sy, int w, int h) {
+		drawScaledShadow(g, font, "N." + info.level(), sx + 4, sy + 4, 0.75F, Theme.TEXT);
+		if (info.shiny()) {
+			drawSparkle(g, sx + w - 10, sy + 4);
+		}
+		float small = 0.65F;
+		int rowTop = sy + h - 3 - 9;
+		if (info.category() != Category.NONE && h >= 30) {
+			drawScaledShadow(g, font, info.category().label, sx + 4, rowTop - 8, 0.65F, info.category().color);
+		}
+		drawBall(g, info.ballId(), sx + 3, rowTop);
+		String dex = info.dexLabel();
+		int badgeX = sx + 3 + 9 + 2;
+		int badgeW = (int) Math.ceil(font.width(dex) * small) + 4;
+		g.fill(badgeX, rowTop + 1, badgeX + badgeW, rowTop + 8, Theme.HEADER);
+		Theme.outline(g, badgeX, rowTop + 1, badgeW, 7, Theme.BORDER);
+		drawScaled(g, font, dex, badgeX + 2, rowTop + 2, small, Theme.TEXT);
+	}
+
+	/** Version texte d'une case (sans modèle 3D) : nom, catégorie, Pokéball, Pokédex, niveau. */
+	private void drawCellText(GuiGraphics g, Font font, PokemonInfo info, int sx, int sy, int w, int h) {
 		// Haut : nom (réduit si trop long), étincelle shiny à droite.
 		float nameScale = 0.85F;
 		int nameRoom = w - 8 - (info.shiny() ? 12 : 0);
@@ -403,8 +655,6 @@ public class PcOverlay {
 		drawScaled(g, font, level, levelX, rowTop + 2, small, Theme.MUTED);
 	}
 
-	// ----------------------------------------------------------- panneau de détails
-
 	private void renderDetails(GuiGraphics g, Font font, PokemonInfo info, int x, int y, int w, int h) {
 		g.fill(x, y, x + w, y + h, Theme.SLOT);
 		Theme.outline(g, x, y, w, h, Theme.SLOT_BORDER);
@@ -417,7 +667,18 @@ public class PcOverlay {
 			detailsFor = info.uuid();
 			detailsFrame = frame;
 		}
-		Details d = details;
+		// Modèle 3D à droite (z + 60) ; tout le texte est dessiné par-dessus (z + 120).
+		ModelRenderer.draw(g, info, "details", x + w - 78, y + 16, 74, 70);
+		g.pose().pushPose();
+		g.pose().translate(0.0F, 0.0F, 120.0F);
+		try {
+			renderDetailsText(g, font, info, details, x, y, w, h);
+		} finally {
+			g.pose().popPose();
+		}
+	}
+
+	private void renderDetailsText(GuiGraphics g, Font font, PokemonInfo info, Details d, int x, int y, int w, int h) {
 		int left = x + 8;
 		int bottom = y + h - 4;
 		int cy = y + 6;
@@ -503,6 +764,15 @@ public class PcOverlay {
 	}
 
 	// ------------------------------------------------------------------ dessin
+
+	/** Comme drawScaled, avec une ombre : reste lisible par-dessus un modèle 3D. */
+	private static void drawScaledShadow(GuiGraphics g, Font font, String text, int x, int y, float scale, int color) {
+		g.pose().pushPose();
+		g.pose().translate((float) x, (float) y, 0.0F);
+		g.pose().scale(scale, scale, 1.0F);
+		g.drawString(font, text, 0, 0, color, true);
+		g.pose().popPose();
+	}
 
 	/** Texte réduit (échelle < 1), dessiné à la position (x, y) en pixels de l'écran. */
 	private static void drawScaled(GuiGraphics g, Font font, String text, int x, int y, float scale, int color) {
@@ -624,6 +894,19 @@ public class PcOverlay {
 				return true;
 			}
 			if (customUiEnabled) {
+				searchFocused = inside(mouseX, mouseY, searchX, searchY, searchW, 18);
+				if (searchFocused) {
+					return true;
+				}
+				UiButton[] filterButtons = PcFilter.isActive()
+						? new UiButton[]{shinyButton, categoryButton, ballButton, clearButton, nextResult}
+						: new UiButton[]{shinyButton, categoryButton, ballButton};
+				for (UiButton b : filterButtons) {
+					if (b.contains(mouseX, mouseY)) {
+						b.click();
+						return true;
+					}
+				}
 				if (prevBox.contains(mouseX, mouseY)) {
 					prevBox.click();
 					return true;
@@ -634,6 +917,10 @@ public class PcOverlay {
 				}
 				if (diagButton.contains(mouseX, mouseY)) {
 					diagButton.click();
+					return true;
+				}
+				if (modelButton.contains(mouseX, mouseY)) {
+					modelButton.click();
 					return true;
 				}
 				startPress(mouseX, mouseY);
@@ -791,5 +1078,50 @@ public class PcOverlay {
 			changeBox(1);
 		}
 		return true;
+	}
+
+	/** @return true si la touche est consommée (quand le champ de recherche a le focus). */
+	public boolean keyPressed(int key, int scancode, int modifiers) {
+		if (!customUiEnabled || !searchFocused) {
+			return false;
+		}
+		if (key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
+			searchFocused = false;
+		} else if (key == GLFW.GLFW_KEY_BACKSPACE) {
+			PcFilter.backspace();
+		} else if (key == GLFW.GLFW_KEY_DELETE) {
+			PcFilter.setText("");
+		} else if ((modifiers & GLFW.GLFW_MOD_CONTROL) != 0) {
+			if (key == GLFW.GLFW_KEY_V) {
+				String clipboard = Minecraft.getInstance().keyboardHandler.getClipboard();
+				if (clipboard != null) {
+					PcFilter.append(clipboard.replaceAll("[\\r\\n]+", " "));
+				}
+			}
+		} else {
+			String typed = typedCharacter(key, scancode);
+			if (typed != null) {
+				PcFilter.append(typed);
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Caractère correspondant à une touche, selon le clavier (AZERTY compris). Les touches de chiffres donnent
+	 * toujours un chiffre, même sans Maj. Les accents ne comptent pas dans la recherche.
+	 */
+	private static String typedCharacter(int key, int scancode) {
+		if (key >= GLFW.GLFW_KEY_0 && key <= GLFW.GLFW_KEY_9) {
+			return String.valueOf((char) ('0' + (key - GLFW.GLFW_KEY_0)));
+		}
+		if (key >= GLFW.GLFW_KEY_KP_0 && key <= GLFW.GLFW_KEY_KP_9) {
+			return String.valueOf((char) ('0' + (key - GLFW.GLFW_KEY_KP_0)));
+		}
+		if (key == GLFW.GLFW_KEY_SPACE) {
+			return " ";
+		}
+		String name = GLFW.glfwGetKeyName(key, scancode);
+		return name == null || name.isEmpty() ? null : name.toLowerCase(Locale.ROOT);
 	}
 }

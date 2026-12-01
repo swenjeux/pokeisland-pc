@@ -3,6 +3,7 @@ package fr.pokeisland.pcui.client;
 import fr.pokeisland.pcui.PokeIslandPcUi;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenMouseEvents;
 
 import java.util.HashSet;
@@ -33,6 +34,8 @@ public class PokeIslandPcUiClient implements ClientModInitializer {
 					!overlay.mouseClicked(mouseX, mouseY, button));
 			ScreenMouseEvents.allowMouseRelease(screen).register((s, mouseX, mouseY, button) ->
 					!overlay.mouseReleased(mouseX, mouseY, button));
+			ScreenKeyboardEvents.allowKeyPress(screen).register((s, key, scancode, modifiers) ->
+					!overlay.keyPressed(key, scancode, modifiers));
 			ScreenMouseEvents.allowMouseScroll(screen).register((s, mouseX, mouseY, horizontal, vertical) ->
 					!overlay.mouseScrolled(vertical));
 		});
