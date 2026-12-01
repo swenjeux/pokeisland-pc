@@ -24,7 +24,8 @@ import java.util.UUID;
  * on se contente de le recouvrir avec notre interface et de bloquer ses clics tant que
  * la nouvelle interface est active. Le bouton « Interface d'origine » retire simplement la couche.
  *
- * Version 0.4 : équipe à gauche, boîte du PC au centre, détails à droite, glisser-déposer pour déplacer.
+ * Version 0.5 : équipe à gauche, boîte du PC au centre, détails à droite, déplacements par glisser-déposer
+ * OU par clic puis clic, bouton « Copier diagnostic », noms d'événements en couleur.
  */
 public class PcOverlay {
 	private static final int GOLD = 0xFFFFD54F;
@@ -36,7 +37,8 @@ public class PcOverlay {
 	private static final int PARTY_GAP = 16;
 	private static final int DETAIL_W = 170;
 	private static final int DRAG_THRESHOLD = 4;
-	private static final long STATUS_MS = 3000L;
+	private static final long STATUS_MS = 4000L;
+	private static final long ERROR_MS = 9000L;
 	private static final long COOLDOWN_MS = 400L;
 
 	/** Mémorisés pendant la session. */
@@ -45,6 +47,9 @@ public class PcOverlay {
 
 	/** Pokémon pris à la souris : d'où il vient. */
 	private record DragSource(boolean inParty, int index, int box, PokemonInfo info) {
+		boolean sameCell(DragSource other) {
+			return other != null && inParty == other.inParty && index == other.index && (inParty || box == other.box);
+		}
 	}
 
 	private final Screen screen;
@@ -52,6 +57,7 @@ public class PcOverlay {
 	private final UiButton toCustom = new UiButton("Nouveau design", () -> customUiEnabled = true);
 	private final UiButton prevBox = new UiButton("<", () -> changeBox(-1));
 	private final UiButton nextBox = new UiButton(">", () -> changeBox(1));
+	private final UiButton diagButton = new UiButton("Copier diagnostic", this::copyDiagnostic);
 
 	private List<List<PokemonInfo>> boxes;
 	private List<PokemonInfo> party;
@@ -59,14 +65,18 @@ public class PcOverlay {
 	private int lastRefresh = -1000;
 
 	private String status;
+	private boolean statusError;
 	private long statusUntil;
 	private long busyUntil;
 
-	// Glisser-déposer et sélection.
+	// Glisser-déposer, clic puis clic, et sélection.
 	private DragSource dragSource;
+	private boolean leftDown;
 	private boolean dragging;
 	private int pressX;
 	private int pressY;
+	/** Pokémon « en main » (mode clic puis clic). */
+	private DragSource carried;
 	private UUID selectedUuid;
 
 	// Détails du Pokémon affiché (relus de temps en temps, car les EV changent).
@@ -115,8 +125,8 @@ public class PcOverlay {
 		frame++;
 		if (frame - lastRefresh >= REFRESH_FRAMES) {
 			lastRefresh = frame;
-			boxes = CobblemonBridge.readBoxes();
-			party = CobblemonBridge.readParty();
+			boxes = CobblemonBridge.readBoxes(screen);
+			party = CobblemonBridge.readParty(screen);
 		}
 		if (boxes != null && !boxes.isEmpty()) {
 			currentBox = Math.floorMod(currentBox, boxes.size());
@@ -131,7 +141,25 @@ public class PcOverlay {
 
 	private void setStatus(String message) {
 		status = message;
+		statusError = false;
 		statusUntil = System.currentTimeMillis() + STATUS_MS;
+	}
+
+	private void setError(String message) {
+		status = message;
+		statusError = true;
+		statusUntil = System.currentTimeMillis() + ERROR_MS;
+	}
+
+	private void copyDiagnostic() {
+		try {
+			String text = CobblemonBridge.diagnostic(screen, findSelected());
+			Minecraft.getInstance().keyboardHandler.setClipboard(text);
+			setStatus("Diagnostic copié : colle-le dans la conversation (Ctrl+V).");
+		} catch (RuntimeException e) {
+			PokeIslandPcUi.LOGGER.error("[PokéIsland PC UI] Diagnostic impossible", e);
+			setError("Diagnostic impossible (voir logs/latest.log).");
+		}
 	}
 
 	private PokemonInfo partyAt(int i) {
@@ -173,12 +201,8 @@ public class PcOverlay {
 	private void renderCustom(GuiGraphics g, Font font, int mouseX, int mouseY) {
 		refreshIfNeeded();
 
-		// Si le bouton a été relâché hors de l'écran, on annule le glisser-déposer.
-		if (dragSource != null && !Minecraft.getInstance().mouseHandler.isLeftPressed()) {
-			dragSource = null;
-			dragging = false;
-		}
-		if (dragSource != null && !dragging
+		// Le glissement commence quand la souris s'éloigne de quelques pixels, bouton enfoncé.
+		if (dragSource != null && leftDown && !dragging
 				&& Math.abs(mouseX - pressX) + Math.abs(mouseY - pressY) > DRAG_THRESHOLD) {
 			dragging = true;
 		}
@@ -194,12 +218,15 @@ public class PcOverlay {
 
 		g.fill(x0, y0, x1, y0 + 24, Theme.HEADER);
 		g.drawString(font, "PC PokéIsland", x0 + 10, y0 + 8, Theme.TEXT, false);
-		if (status != null && System.currentTimeMillis() < statusUntil) {
-			g.drawCenteredString(font, status, screen.width / 2, y0 + 8, GOLD);
-		}
-
 		toOriginal.layout(x1 - 138, y0 + 3, 130, 18);
 		toOriginal.render(g, font, mouseX, mouseY);
+		diagButton.layout(x1 - 138 - 8 - 112, y0 + 3, 112, 18);
+		diagButton.render(g, font, mouseX, mouseY);
+		if (status != null && System.currentTimeMillis() < statusUntil) {
+			int room = Math.max(40, x1 - 138 - 8 - 112 - 8 - (x0 + 110));
+			String shown = font.plainSubstrByWidth(status, room);
+			g.drawString(font, shown, x0 + 110, y0 + 8, statusError ? 0xFFFF8A80 : GOLD, false);
+		}
 
 		// Dimensions : équipe à gauche, grille du PC au centre, détails à droite.
 		int navY = y0 + 30;
@@ -228,21 +255,22 @@ public class PcOverlay {
 				? "Boîte -"
 				: "Boîte " + (currentBox + 1) + " / " + boxes.size();
 		g.drawCenteredString(font, boxLabel, centerX, navY + 5, Theme.TEXT);
-		g.drawString(font, "Équipe", partyX, navY + 5, Theme.TEXT, false);
+		g.drawString(font, party == null ? "Équipe (illisible)" : "Équipe", partyX, navY + 5,
+				party == null ? 0xFFFF8A80 : Theme.TEXT, false);
 		g.drawString(font, "Détails", detailX, navY + 5, Theme.TEXT, false);
 
 		PokemonInfo hovered = null;
 		boolean hoveredInParty = false;
-		int dropParty = dragging ? partyIndexAt(mouseX, mouseY) : -1;
-		int dropPc = dragging ? pcIndexAt(mouseX, mouseY) : -1;
+		boolean placing = dragging || carried != null;
+		int dropParty = placing ? partyIndexAt(mouseX, mouseY) : -1;
+		int dropPc = placing ? pcIndexAt(mouseX, mouseY) : -1;
 
 		// Équipe (6 cases en colonne).
 		for (int i = 0; i < PARTY_SIZE; i++) {
 			int sy = gridY + i * (partySlotH + GAP);
 			PokemonInfo info = partyAt(i);
 			drawCell(g, font, info, partyX, sy, slotW, partySlotH);
-			markCell(g, info, dragSource != null && dragging && dragSource.inParty() && dragSource.index() == i,
-					dropParty == i, partyX, sy, slotW, partySlotH);
+			markCell(g, info, isSource(true, i, -1), dropParty == i, partyX, sy, slotW, partySlotH);
 			if (info != null && inside(mouseX, mouseY, partyX, sy, slotW, partySlotH)) {
 				hovered = info;
 				hoveredInParty = true;
@@ -257,9 +285,7 @@ public class PcOverlay {
 				int index = r * COLS + c;
 				PokemonInfo info = pcAt(currentBox, index);
 				drawCell(g, font, info, sx, sy, slotW, slotH);
-				markCell(g, info, dragSource != null && dragging && !dragSource.inParty()
-								&& dragSource.box() == currentBox && dragSource.index() == index,
-						dropPc == index, sx, sy, slotW, slotH);
+				markCell(g, info, isSource(false, index, currentBox), dropPc == index, sx, sy, slotW, slotH);
 				if (info != null && inside(mouseX, mouseY, sx, sy, slotW, slotH)) {
 					hovered = info;
 					hoveredInParty = false;
@@ -276,12 +302,17 @@ public class PcOverlay {
 		PokemonInfo shown = hovered != null ? hovered : findSelected();
 		renderDetails(g, font, shown, detailX, gridY, DETAIL_W, gridH);
 
-		if (dragging && dragSource != null) {
+		DragSource ghost = dragging && dragSource != null ? dragSource : carried;
+		if (ghost != null) {
 			// Le Pokémon « collé » à la souris.
 			g.pose().pushPose();
 			g.pose().translate(0.0F, 0.0F, 2000.0F);
-			drawCell(g, font, dragSource.info(), mouseX - slotW / 2, mouseY - slotH / 2, slotW, slotH);
+			drawCell(g, font, ghost.info(), mouseX - slotW / 2, mouseY - slotH / 2, slotW, slotH);
 			g.pose().popPose();
+			if (carried != null && !dragging) {
+				g.drawCenteredString(font, "Clique sur une case pour le déposer - clic droit : annuler",
+						screen.width / 2, y1 - 14, Theme.ACCENT);
+			}
 		} else if (hovered != null) {
 			renderTooltip(g, font, hovered, hoveredInParty, mouseX, mouseY);
 		}
@@ -309,6 +340,12 @@ public class PcOverlay {
 			}
 		}
 		return -1;
+	}
+
+	/** La case est-elle l'origine du Pokémon en cours de glissement ou « en main » ? */
+	private boolean isSource(boolean inParty, int index, int box) {
+		DragSource probe = new DragSource(inParty, index, box, null);
+		return (dragging && probe.sameCell(dragSource)) || probe.sameCell(carried);
 	}
 
 	/** Surbrillance : case sélectionnée, case d'origine d'un glissement (assombrie), case visée. */
@@ -421,8 +458,8 @@ public class PcOverlay {
 			ivTotal += Math.max(iv, 0);
 			evTotal += Math.max(ev, 0);
 			drawScaled(g, font, Details.STAT_LABELS[i], left, cy, 0.8F, Theme.TEXT);
-			drawStatValue(g, font, iv, 31, ivX, cy);
-			drawStatValue(g, font, ev, 252, evX, cy);
+			drawStatValue(g, font, iv, 31, ivX, cy, d.ivsBase()[i] >= 0 && iv != d.ivsBase()[i]);
+			drawStatValue(g, font, ev, 252, evX, cy, false);
 			cy += 9;
 		}
 		if (cy + 8 <= bottom) {
@@ -449,12 +486,12 @@ public class PcOverlay {
 	}
 
 	/** Valeur + petite barre (couleur selon le remplissage : doré quand c'est le maximum). */
-	private static void drawStatValue(GuiGraphics g, Font font, int value, int max, int x, int y) {
+	private static void drawStatValue(GuiGraphics g, Font font, int value, int max, int x, int y, boolean boosted) {
 		if (value < 0) {
 			drawScaled(g, font, "?", x, y, 0.8F, Theme.MUTED);
 			return;
 		}
-		drawScaled(g, font, String.valueOf(value), x, y, 0.8F, Theme.TEXT);
+		drawScaled(g, font, String.valueOf(value), x, y, 0.8F, boosted ? Theme.ACCENT : Theme.TEXT);
 		int barX = x + 18;
 		int barW = 32;
 		float ratio = Math.min(1.0F, (float) value / max);
@@ -540,7 +577,7 @@ public class PcOverlay {
 			lines.add("Pokéball : " + info.ball());
 			colors.add(Theme.TEXT);
 		}
-		lines.add("Glisser-déposer pour déplacer");
+		lines.add("Glisser-déposer, ou clic puis clic, pour déplacer");
 		colors.add(Theme.ACCENT);
 		if (Screen.hasShiftDown()) {
 			// Détails techniques (utiles pour repérer comment le serveur identifie fusions et événements).
@@ -595,31 +632,48 @@ public class PcOverlay {
 					nextBox.click();
 					return true;
 				}
+				if (diagButton.contains(mouseX, mouseY)) {
+					diagButton.click();
+					return true;
+				}
 				startPress(mouseX, mouseY);
 			}
+		} else if (button == 1 && customUiEnabled) {
+			// Clic droit : annule un glissement ou un Pokémon « en main ».
+			if (carried != null || dragSource != null) {
+				setStatus("Déplacement annulé.");
+			}
+			carried = null;
+			dragSource = null;
+			dragging = false;
+			leftDown = false;
 		}
 		return customUiEnabled;
 	}
 
-	/** Bouton enfoncé sur un Pokémon : ce sera soit un clic (sélection), soit un glissement. */
-	private void startPress(double mouseX, double mouseY) {
-		dragSource = null;
-		dragging = false;
+	/** Le Pokémon (équipe ou PC) sous la souris, ou null si la case est vide ou hors des cases. */
+	private DragSource sourceAt(double mouseX, double mouseY) {
 		int p = partyIndexAt(mouseX, mouseY);
 		if (p >= 0) {
 			PokemonInfo info = partyAt(p);
-			if (info != null) {
-				dragSource = new DragSource(true, p, -1, info);
-			}
-		} else {
-			int c = pcIndexAt(mouseX, mouseY);
-			PokemonInfo info = c >= 0 ? pcAt(currentBox, c) : null;
-			if (info != null) {
-				dragSource = new DragSource(false, c, currentBox, info);
-			}
+			return info == null ? null : new DragSource(true, p, -1, info);
 		}
+		int c = pcIndexAt(mouseX, mouseY);
+		PokemonInfo info = c >= 0 ? pcAt(currentBox, c) : null;
+		return info == null ? null : new DragSource(false, c, currentBox, info);
+	}
+
+	/** Bouton enfoncé : ce sera soit un clic (prendre / déposer), soit un glissement. */
+	private void startPress(double mouseX, double mouseY) {
+		leftDown = true;
+		dragging = false;
+		dragSource = sourceAt(mouseX, mouseY);
 		pressX = (int) mouseX;
 		pressY = (int) mouseY;
+	}
+
+	private boolean overCell(double mouseX, double mouseY) {
+		return partyIndexAt(mouseX, mouseY) >= 0 || pcIndexAt(mouseX, mouseY) >= 0;
 	}
 
 	/** @return true si le relâchement est consommé. */
@@ -627,15 +681,31 @@ public class PcOverlay {
 		if (!customUiEnabled) {
 			return false;
 		}
-		if (button == 0 && dragSource != null) {
-			DragSource source = dragSource;
+		if (button == 0) {
+			DragSource pressed = dragSource;
 			boolean wasDragging = dragging;
+			leftDown = false;
 			dragSource = null;
 			dragging = false;
-			if (wasDragging) {
-				drop(source, mouseX, mouseY);
+			if (wasDragging && pressed != null) {
+				// Glisser-déposer : on lâche sur une case.
+				carried = null;
+				drop(pressed, mouseX, mouseY);
+			} else if (carried != null) {
+				// Deuxième clic du mode « clic puis clic ».
+				DragSource from = carried;
+				carried = null;
+				if (overCell(mouseX, mouseY) && !from.sameCell(pressed)) {
+					drop(from, mouseX, mouseY);
+				} else {
+					setStatus("Déplacement annulé.");
+				}
+			} else if (pressed != null) {
+				// Premier clic : le Pokémon est pris « en main » (et sélectionné pour le panneau de détails).
+				carried = pressed;
+				selectedUuid = pressed.info().uuid();
 			} else {
-				selectedUuid = source.info().uuid();
+				selectedUuid = null;
 			}
 		}
 		return true;
@@ -648,8 +718,8 @@ public class PcOverlay {
 		if (toParty < 0 && toPc < 0) {
 			return; // lâché en dehors des cases : on annule
 		}
-		if (boxes == null || party == null || src.info().uuid() == null) {
-			setStatus("Données pas encore chargées.");
+		if (src.info().uuid() == null) {
+			setError("Ce Pokémon n'a pas pu être lu.");
 			return;
 		}
 		boolean sameSpot = toParty >= 0
@@ -658,9 +728,17 @@ public class PcOverlay {
 		if (sameSpot) {
 			return;
 		}
+		if (boxes == null) {
+			setError("Le PC n'est pas encore chargé.");
+			return;
+		}
+		if ((src.inParty() || toParty >= 0) && party == null) {
+			setError("Équipe illisible : impossible de déplacer depuis ou vers l'équipe (bouton « Copier diagnostic »).");
+			return;
+		}
 		PokemonInfo target = toParty >= 0 ? partyAt(toParty) : pcAt(currentBox, toPc);
 		if (target != null && target.uuid() == null) {
-			setStatus("Ce Pokémon n'a pas pu être lu.");
+			setError("Le Pokémon de la case visée n'a pas pu être lu.");
 			return;
 		}
 		if (!canSend()) {
@@ -670,7 +748,9 @@ public class PcOverlay {
 		UUID id = src.info().uuid();
 		String error;
 		if (!src.inParty() && toPc >= 0) {
-			error = CobblemonBridge.movePcToPc(id, src.box(), src.index(), currentBox, toPc);
+			error = target == null
+					? CobblemonBridge.movePcToPc(id, src.box(), src.index(), currentBox, toPc)
+					: CobblemonBridge.swapPcPc(id, src.box(), src.index(), target.uuid(), currentBox, toPc);
 		} else if (!src.inParty()) {
 			error = target == null
 					? CobblemonBridge.moveToParty(id, src.box(), src.index(), toParty)
@@ -682,7 +762,11 @@ public class PcOverlay {
 		} else {
 			error = CobblemonBridge.movePartyToParty(id, src.index(), toParty);
 		}
-		setStatus(error != null ? error : "Ordre envoyé : " + src.info().displayName());
+		if (error != null) {
+			setError(error);
+		} else {
+			setStatus("Ordre envoyé : " + src.info().displayName());
+		}
 		lastRefresh = frame - 1000; // relire le PC dès l'image suivante
 	}
 

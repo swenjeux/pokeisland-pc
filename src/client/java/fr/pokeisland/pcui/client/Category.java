@@ -3,12 +3,13 @@ package fr.pokeisland.pcui.client;
 /**
  * Catégorie spéciale d'un Pokémon, dans l'ordre de priorité demandé :
  * Fusion, Événement, Légendaire, Fabuleux, Ultra-chimère, Paradoxe.
- * (FUSION et EVENT ne sont pas encore détectées : on attend de savoir comment le serveur les repère.)
+ * Chaque événement a son propre nom et sa propre couleur.
  */
 enum Category {
 	NONE("", 0),
 	FUSION("Fusion", 0xFFE53935),
-	EVENT("Événement", 0xFF26C6DA),
+	EVENT_ECLIPSE("Éclipse", 0xFF7986CB),
+	EVENT_HALLOWEEN("Halloween", 0xFFFFB74D),
 	LEGENDARY("Légendaire", 0xFFAB47BC),
 	MYTHICAL("Fabuleux", 0xFFF06292),
 	ULTRA_BEAST("Ultra-chimère", 0xFF66BB6A),
@@ -20,5 +21,9 @@ enum Category {
 	Category(String label, int color) {
 		this.label = label;
 		this.color = color;
+	}
+
+	boolean isEvent() {
+		return this == EVENT_ECLIPSE || this == EVENT_HALLOWEEN;
 	}
 }
